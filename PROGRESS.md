@@ -1174,6 +1174,7 @@ tracing off. A trace that just stops is not necessarily a hang.
 | **Kernel module to map high-half addresses** | The kernel half is where the *host* kernel lives. Nothing can map guest kernel VAs there. | reasoning, not testable |
 | **glibc `setcontext` to enter the guest** | Restores only C-ABI registers and deliberately **zeroes RAX** to return 0; also skips RFLAGS/R10/R11. Silently discarded the value the VMM supplied to complete an `in`. Guest entry now restores the full register file in asm. | debugged from a wrong result |
 | **`sysenter` as a #UD probe** | On Intel it stays **legal in long mode** whenever `IA32_SYSENTER_CS` is non-zero (Linux sets it for compat), so it branches into the kernel instead of faulting. Use `ud2`. | crashed the test process |
+| **`rdfsbase` in the signal trampoline to track the guest's FS base** | The trampoline is entered for *every* signal, including ones taken when FS is already the host's, so it cannot tell "the guest's base" from "the base a previous swap installed". It records the host's base as the guest's and corrupts the tracked value. Sample on a genuine guest->host transition instead. | 152 logged divergences; the first reads `seen=<host FS>` at a guest RIP |
 | **Intercepting `pushfq`/`popfq` to virtualise IF** | Neither is privileged, so neither faults in ring 3. `pushfq` returns the *host's* real EFLAGS (IF always 1) and `popfq` silently drops IF. IOPL=3 would need `CAP_SYS_RAWIO`; making the stack non-writable would trap every push. IF has to be paravirtualised into guest memory instead (§6). | `start_kernel` WARN "Interrupts were enabled *very* early", `EFLAGS: 00010202` |
 | **Reading guest console output from a userspace write to `/dev/console`** | printk reaches the 8250 by polling LSR, but the tty layer uses **interrupt-driven TX**, which never drains in this microVM. `/init` ran correctly and silently for four boot attempts. Log from guest userspace via **`/dev/kmsg`**. | `sleep 3` in `/init` shifted the halt timestamp while producing zero output |
 
@@ -1532,6 +1533,67 @@ path engages. Both boot the virtio-blk rootfs to `DONE` and halt.
 **ARM hosts are out of scope by design.** kvmu's premise is that guest ISA ==
 host ISA so guest code runs natively; an ARM host running an x86-64 guest is
 emulation, which is the thing this project exists not to do.
+
+### Tryouts and dead ends: the FS/GS readback for AMD
+
+Recorded in full because the *result* was negative and the knowledge is the
+whole return on the time. Three attempts, all reverted; the tree still boots.
+
+**Goal.** On AMD, `cpuid` cannot be intercepted, so FSGSBASE cannot be hidden
+from the guest. A guest that has it sets its FS base with an **unprivileged**
+`wrfsbase` that never traps, leaving kvmu's tracked copy stale -- the next resume
+installs the old value over the guest's and its next `%fs:0` read faults at
+address 0. The plan was to stop *hiding* the feature and start *reading the base
+back*, so it cannot go stale however the guest set it.
+
+| attempt | result |
+|---|---|
+| **1. `rdfsbase` in the trampoline + advertise FSGSBASE** | `/init` died with `SIGSEGV` almost immediately |
+| **2. `rdfsbase` in the trampoline, FSGSBASE still hidden** | Also broke the boot. So the readback is not a passive addition -- it actively made things worse on a path that previously worked |
+| **3. Instrument the divergence rather than guess** | Found the actual reason |
+
+**What attempt 3 established.** Logging every case where the read-back base
+disagreed with the tracked one gave 152 divergences, and the *first* is the
+answer:
+
+```
+FSDIV tracked=0x0            seen=0x797ce21ff6c0  sig=11 cpl=0 rip=0x415dfcff
+FSDIV tracked=0x797ce21ff6c0 seen=0x0             sig=11 cpl=0 rip=0x41041708
+```
+
+`0x797ce21ff6c0` is the **host's** FS base, sampled at a *guest* RIP. So some
+traps arrive at the trampoline with FS **already swapped to the host's** -- and
+the readback then records the host's base as if it were the guest's, writes it
+into `sregs.fs_base`, and installs it as the guest's on the way out. The second
+line is the same corruption reflected back: the tracked value is now the host's
+and the guest is genuinely running with 0.
+
+**The conclusion is not "the idea is wrong" but "the sampling point is wrong."**
+The trampoline is entered for every signal, including ones taken when FS is
+already the host's, so it cannot distinguish "this is the guest's base" from
+"this is the base a previous swap installed". A correct version has to sample
+only on transitions that are genuinely guest -> host, which the trampoline alone
+cannot tell.
+
+**And attempt 1 exposed a second, independent problem** that no amount of FS work
+addresses: advertising FSGSBASE makes Linux manipulate the **GS** base with
+`rdgsbase`/`wrgsbase` instead of `swapgs`. That breaks two things at once --
+kvmu programs the real GS base from `sregs.gs_base` on entry and would clobber
+whatever the guest set, and `swapgs` is the *timing* half of the CPL signal
+(`Vcpu::cpl`), so losing it costs the ability to know which ring the guest is in.
+
+**So AMD needs three things together**, and knowing that is worth more than the
+code that did not land:
+
+1. FS base sampled somewhere that can tell a guest->host transition from a
+   host->host one.
+2. The same for the **GS** base.
+3. A CPL signal that does not lean on `swapgs`. The paravirt word already
+   supplies the *intent*; `swapgs` supplies the *instant*, and that needs another
+   source.
+
+That is a much more accurate map than "hide one CPUID bit", which is what this
+looked like at the start of the day.
 
 ### Performance against real KVM — measured
 
