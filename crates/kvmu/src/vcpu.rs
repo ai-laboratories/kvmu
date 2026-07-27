@@ -1582,8 +1582,28 @@ impl Vcpu {
         // TSS -- the guest kernel's entry code assumes it is already on the
         // kernel stack and would scribble over the user stack otherwise.
         let old_rsp = self.regs.rsp;
-        let old_ss = self.sregs.ss;
         let from_user = self.cpl() == 3;
+
+        // The CS/SS pushed for a fault taken in ring 3 must carry RPL 3.
+        //
+        // `sregs.cs` cannot be trusted here: the guest reaches userspace with an
+        // `iretq` that does not trap, so it still holds the *kernel* selector.
+        // Pushing that made the frame look like a kernel-mode fault, and Linux's
+        // `error_entry` tests exactly that bit (`testb $3, CS+8(%rsp)`) to decide
+        // whether to `swapgs`. It skipped the swap, so `exc_page_fault` ran with
+        // the *user* GS base still live and faulted on its first per-CPU access
+        // -- over and over, until the entry stack overflowed into the read-only
+        // GDT guard page below it.
+        //
+        // STAR is where the guest itself keeps the user selectors: `sysret`
+        // loads CS from STAR[63:48]+16 and SS from +8, both with RPL 3.
+        let (old_cs, old_ss) = if from_user {
+            let star = self.msrs.get(&MSR_STAR).copied().unwrap_or(0);
+            let base = ((star >> 48) & 0xffff) as u16;
+            (base.wrapping_add(16) | 3, base.wrapping_add(8) | 3)
+        } else {
+            (self.sregs.cs, self.sregs.ss)
+        };
         if from_user {
             if self.sregs.tr_base == 0 {
                 return Err(InjectError::NoTss);
@@ -1616,7 +1636,7 @@ impl Vcpu {
         push(old_ss as u64, self)?;
         push(old_rsp, self)?;
         push(pushed_rflags, self)?;
-        push(self.sregs.cs as u64, self)?;
+        push(old_cs as u64, self)?;
         push(self.regs.rip, self)?;
         if let Some(ec) = error_code {
             push(ec as u64, self)?;

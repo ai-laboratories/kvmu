@@ -5,7 +5,7 @@ works, what is a proven dead end, exactly where we are stuck, and what to do
 next. A new session should be able to read this file and resume without
 re-deriving anything.
 
-Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. The boot now stops inside `kernel_execve()` loading `/init`: a nested fault while servicing `padzero()`'s `clear_user()`.)
+Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. The boot stalls on a `hlt` executed at CPL 3, which parks the vCPU instead of raising #GP.)
 
 ---
 
@@ -806,36 +806,77 @@ switches privilege first, so reading the TSS and pushing the interrupt frame are
 as user accesses and injection failed with a permission violation on the entry
 stack.
 
-### Where the boot stops now — `TSS.RSP0` reads back wrong
+### `TSS.RSP0` was correct — the real bug was the pushed CS
 
-**Guest userspace now runs.** For the first time in the project:
+`rsp0` reading back equal to `tr_base` looked wrong and was not. `cpu_init()`
+says so outright:
 
-```
-user:true faults = 5        <- the shadow MMU serving guest userspace
-RING3 deliveries = 1        <- the ring 3 -> ring 0 stack switch, executing
-```
-
-The remaining failure is precise:
-
-```
-kvmu: RING3 vector=14 tr_base=0x100003000 rsp0=Ok(100003000)
-      user_rsp=0xfffb9a29e90 rip=0xf9bcef581ae
-kvmu: EXIT PageFault { gva: 0x100001ff8, error_code: 3 }
+```c
+	/*
+	 * sp0 points to the entry trampoline stack regardless of what task
+	 * is running.
+	 */
+	load_sp0((unsigned long)(cpu_entry_stack(cpu) + 1));
 ```
 
-`rsp0` comes back **equal to `tr_base`**, which cannot be right: guest kernel
-stacks are vmalloc'd and appear as `0x2000_0000_xxxx` in every oops. So the guest
-takes its #PF on a "stack" that is the TSS itself, scribbles over the
-`cpu_entry_area`, and the next fault cannot be injected.
+and `struct cpu_entry_area` is `gdt[PAGE_SIZE]`, then `entry_stack_page`, then
+`tss` — so the top of the entry stack *is* the address of the TSS. Checking the
+guest source before "fixing" it saved the wrong repair.
 
-The descriptor decode itself is confirmed correct — `desc=0x0000890030004087/0x1`
-is a present (`0x89`) 64-bit TSS based at `0x100003000` — so the suspicion is the
-**read** of `sp0`, not the base. `read_linear(tr_base + 4, 8)` is an unaligned
-8-byte read straddling offset 4 of the TSS; dump the first 24 bytes of the TSS
-and compare against the guest's `cpu_tss_rw` to see whether the value is being
-misread or is genuinely stale (the `cpu_entry_area` alias is read-only and
-`__switch_to` writes the RW alias — if those two are not coherent in the shadow,
-that is the bug and it is the same aliasing class as `__text_poke`).
+The failing address, `0x100001ff8`, is in the `gdt` page, which that struct
+comments as "a **read-only guard page**" below the entry stack. So this was an
+entry-stack **overflow**, i.e. a fault loop. The trace showed it exactly: 28
+identical injections of `#PF` at `cr2=0x1ad00`, from guest RIP
+`exc_page_fault+0x15`:
+
+```asm
+	mov    %cr2,%r13
+	mov    %gs:0x1ad00,%rax      <- faults, reported at 0x1ad00
+```
+
+A `%gs:`-relative per-CPU read faulting *at the offset itself* means the GS base
+was **0** — the user GS, not the kernel one. Linux's `error_entry` decides
+whether to `swapgs` with `testb $3, CS+8(%rsp)`: it looks at the CS **we
+pushed**. And `sregs.cs` still held the kernel selector, because the guest
+reaches userspace through an `iretq` that does not trap. So a genuine ring-3
+fault was delivered with a frame claiming ring 0, the guest skipped its
+`swapgs`, and `exc_page_fault` faulted on its first per-CPU access — forever.
+
+`deliver_vector` now derives the user CS/SS from **STAR** when the fault comes
+from ring 3 (`sysret` loads CS from `STAR[63:48]+16` and SS from `+8`, both RPL
+3), which is where the guest itself keeps them.
+
+### **Guest userspace runs**
+
+```
+user:true faults = 389      <- /init demand-paging its own text and data
+RING3 deliveries = 89       <- ring 3 -> ring 0 stack switches, repeatedly
+INJECTs          = 100      <- page faults reflected into the guest kernel
+Exit::Syscall    = 0        <- LSTAR was set, so syscalls were *reflected*
+```
+
+with the guest executing at userspace RIPs (`0xf8df152xxxx`) under its own CR3
+(`0x3016000`). `/init` is a real process, faulting in its pages, and the guest
+kernel is servicing those faults on a properly switched kernel stack.
+
+This is the first time guest userspace has executed under kvmu at all.
+
+### Where it stops now — a `hlt` at a userspace RIP
+
+The VM no longer crashes; it **stalls**. Five `Exit::Hlt` arrive with the guest
+RIP in *userspace* (`0xf8df152e29c`), and `VcpuFd::run()` duly parks the vCPU,
+so the guest never progresses and the run times out.
+
+A `hlt` at CPL 3 must raise `#GP`, not halt the machine — so the immediate fix is
+that `Insn::Hlt` has to consult `cpl()` and inject `#GP` (vector 13) rather than
+exiting, exactly as hardware would. That is small.
+
+The more interesting question is *why* guest userspace is executing `0xf4` at
+all. Either musl is running code we have corrupted, or the byte is part of an
+instruction the decoder is mis-splitting. Note also ~30k port-I/O exits during
+the run with **no new console output**, which suggests a poll loop somewhere.
+Both want the same next step: dump the bytes at the halting RIP and identify the
+instruction before assuming.
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -1200,8 +1241,8 @@ bare metal (no nested virt exposed to the guest)
 └── ordinary cloud VM          <- no /dev/kvm, unprivileged
     └── kvmu                   <- our userspace "KVM"
         └── Firecracker        <- unmodified, recompiled against the facade
-            └── microVM        <- Linux boots to completion and reaches
-                                  "Run /init as init process"   ***** WE ARE HERE
+            └── microVM        <- Linux boots, execs /init, and /init runs
+                                  in guest userspace            ***** WE ARE HERE
 ```
 
 | piece | state |
@@ -1227,38 +1268,35 @@ bare metal (no nested virt exposed to the guest)
 | oops output (`Code:` bytes) | **working** — low-half `maccess.c` fix |
 | idle vCPU parks and reports `EAGAIN`, not an exit | **working** |
 | **guest kernel boots to completion** | **working** — reaches `Run /init as init process` |
-| CPL published by the guest (3rd field of the paravirt word) | **built** — the transition cannot be seen otherwise |
-| SUD machinery, incl. the sigreturn exempt range | **built**, not yet armed in a boot |
-| `syscall`/`sysret` reflection, `ltr`/TSS stack switch | **built**, never yet executed |
-| **`kernel_execve()` loading `/init`** | **blocked** — nested fault in `padzero()`'s `clear_user()` |
-| guest FS base | still tracked but not applied (§3) |
+| `RFLAGS.AC` virtual, and spliced into exception frames | **working** — was the cause of every recent `SIGBUS` |
+| CPL = guest's published ring **and** the live GS half | **working** |
+| SUD armed for guest ring 3; trampoline disarms it first | **working** |
+| `kernel_execve()` loads and starts `/init` | **working** |
+| **guest userspace executes** | **working** — 5 `user:true` faults, 1 ring 3 -> 0 delivery |
+| `TSS.RSP0` and the ring 3 -> ring 0 stack switch | **working** — 89 deliveries in one run |
+| user CS/SS on an exception frame (from STAR) | **working** — was silently breaking the guest's `swapgs` |
+| **guest userspace demand-paging and syscalls** | **working** — 389 user faults, syscalls reflected |
+| **`hlt` executed at CPL 3** | **blocked** — parks the vCPU instead of raising #GP |
+| guest FS base | trampoline restores the *host* base; guest base still not applied |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step — the nested fault while loading `/init`
+### Next step — `hlt` at CPL 3, then follow `/init`
 
-The guest never reaches userspace, so debug this before anything ring-3 related.
-
-1. **Identify the second signal.** Log signal number, `si_addr` and `REG_ERR` at
-   the top of `on_signal` whenever a handler is entered while one is already
-   active (a simple depth counter). That distinguishes "a legitimate recursive
-   shadow fill" — which the fill path is explicitly designed to survive — from a
-   host bug, and it is the one fact currently missing.
-2. **Check the `stac`/`clac` + SMAP interaction.** The outer fault is a
-   supervisor write to a *user* page with `RFLAGS.AC` set. `service_fault` masks
-   `CR4.SMAP` out of the walk when AC is set, but `AC` is read from
-   `self.regs.rflags` — confirm that is the guest's live value at that moment and
-   not a stale copy, and that the resulting fill really maps the page writable.
-3. **Then** the three built-but-unreached paths (SUD arming, `user: true` fills,
-   the TSS stack switch) all come alive at once on the first ring-3 fault. None
-   has executed; expect to debug them together.
-4. **Then the FS base** (§3). musl sets up TLS immediately via
-   `arch_prctl(ARCH_SET_FS)`, which is tracked but not applied, so guest
-   userspace would read the *host's* TLS. Applying it needs the handler to
-   restore host FS in RIP-relative asm before any Rust runs; GS is already handed
-   to the guest outright and is the working model.
-5. Only then: `irqfd`/`ioeventfd` pumping for virtio.
+1. **`Insn::Hlt` must consult `cpl()`.** At CPL 3 it is `#GP` (vector 13), not a
+   halt. Today it exits, `VcpuFd::run()` parks the vCPU, and the VM stalls
+   forever. Small and unambiguous.
+2. **Then work out why userspace runs `0xf4` at all.** Dump the bytes at the
+   halting RIP (`0xf8df152e29c`) and identify the instruction rather than
+   assuming: either the decoder is mis-splitting something, or musl is executing
+   code we have corrupted. The ~30k port-I/O exits with no new console output in
+   the same run point at a poll loop and may be the same story.
+3. **The guest FS base.** The trampoline already restores the *host* FS before
+   any Rust runs, so the hard half is done; applying the *guest* base on entry is
+   what remains. musl sets up TLS via `arch_prctl(ARCH_SET_FS)` immediately, so
+   anything beyond early startup needs it.
+4. Then `irqfd`/`ioeventfd` pumping for virtio.
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
@@ -1400,6 +1438,18 @@ with none of the `kernel/` patches applied.
 * **A signal handler must not assume the trapped context is the guest's.** A
   fault taken inside `kvmu_guest_enter` carries trampoline state, not guest
   state; capturing it into `Vcpu::regs` corrupts the register file (§6).
+* **Check the guest source before "fixing" a value that looks wrong.**
+  `TSS.RSP0` reading back equal to the TSS base looked like an obvious bug; it is
+  exactly what `cpu_init()` programs, because the entry stack sits directly below
+  the TSS. Half an hour of reading beat a plausible repair.
+* **What you push on an exception frame is what the guest reasons about.** The
+  guest decides whether to `swapgs` from the CS *we* supply. A stale kernel CS on
+  a ring-3 fault made Linux skip the swap and fault forever on its first per-CPU
+  access -- a corruption with no wrong memory anywhere.
+* **A guest flag put into the *real* EFLAGS applies to kvmu too.** Setting
+  `RFLAGS.AC` for real enabled x86 alignment checking for the signal handler as
+  well as the guest, and killed the process on the handler's own misaligned
+  stores. IF, AC and IOPL are all virtual; keep them out of the CPU.
 * **Not every privilege transition traps.** `iretq` to a CS with RPL 3 is a
   *same-privilege* return when the host CPL is already 3, so the guest enters
   its own userspace natively and invisibly. Kernel-to-kernel `iret` traps only
