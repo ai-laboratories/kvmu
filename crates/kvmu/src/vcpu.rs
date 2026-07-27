@@ -360,6 +360,7 @@ const ALT_STACK_SIZE: usize = 1 << 20;
 const ALT_STACK_MAGIC: u32 = 0x6b76_6d75; // "kvmu"
 
 const ARCH_GET_FS: c_int = 0x1003;
+const ARCH_SET_FS: c_int = 0x1002;
 
 extern "C" {
     fn kvmu_signal_trampoline();
@@ -788,6 +789,8 @@ thread_local! {
     /// handler is not formally async-signal-safe, but the slot is written before
     /// any guest instruction can run, so no lazy initialisation happens here.
     static CURRENT: Cell<*mut Vcpu> = const { Cell::new(std::ptr::null_mut()) };
+    /// This thread's own FS base, captured before the guest is ever entered.
+    static HOST_FS: Cell<u64> = const { Cell::new(0) };
 }
 
 pub struct Vcpu {
@@ -926,6 +929,7 @@ impl Vcpu {
             arch_prctl(ARCH_GET_FS, &mut fs_base as *mut u64 as libc::c_ulong);
             (base as *mut u32).write(ALT_STACK_MAGIC);
             ((base + 8) as *mut u64).write(fs_base);
+            HOST_FS.with(|f| f.set(fs_base));
 
             let ss = libc::stack_t {
                 ss_sp: base as *mut c_void,
@@ -1054,6 +1058,7 @@ impl Vcpu {
                 // Hand GS back to the host, and let host code use `cpuid`
                 // again, before any VMM code runs on this thread.
                 Self::set_host_gs_base(0);
+                Self::set_host_fs_base(HOST_FS.with(|f| f.get()));
                 if self.cpuid_faulting {
                     Self::set_cpuid_faulting(false);
                 }
@@ -1067,6 +1072,7 @@ impl Vcpu {
             // The guest owns GS, and must not see the host CPU, for as long as
             // it is running.
             Self::set_host_gs_base(self.sregs.gs_base);
+            Self::set_host_fs_base(self.sregs.fs_base);
             if self.cpuid_faulting {
                 Self::set_cpuid_faulting(true);
             }
@@ -1244,6 +1250,21 @@ impl Vcpu {
     /// `swapgs`, never per memory access. The host supports `fsgsbase`, so
     /// `wrgsbase` would avoid the syscall entirely -- worth doing once there is
     /// a boot to measure.
+    /// Give the guest the real FS base, or hand the host's back.
+    ///
+    /// FS is where the *host's* TLS lives, which is why this was tracked but
+    /// never applied: the first libc call in the signal handler would fault.
+    /// That is now safe, because `kvmu_signal_trampoline` restores the host base
+    /// from the alternate stack in RIP-relative asm before any Rust runs.
+    ///
+    /// It is not optional for userspace: musl reads its thread pointer from
+    /// `%fs:0` and compares it against the value it installed, executing `hlt`
+    /// when they disagree -- which is exactly how `/init` was dying.
+    fn set_host_fs_base(v: u64) {
+        // SAFETY: ARCH_SET_FS only writes this thread's FS base.
+        unsafe { arch_prctl(ARCH_SET_FS, v as libc::c_ulong) };
+    }
+
     fn set_host_gs_base(v: u64) {
         // SAFETY: ARCH_SET_GS only changes this thread's GS base, which host
         // userspace does not use.
@@ -1993,6 +2014,23 @@ impl Vcpu {
 
         match d.insn {
             Insn::Hlt => {
+                // `hlt` is privileged: at CPL 3 it raises #GP, it does not stop
+                // the machine. Exiting here instead parked the vCPU and stalled
+                // the whole VM on a fault that the guest was perfectly able to
+                // handle itself.
+                if self.cpl() == 3 {
+                    if debug_enabled() {
+                        eprintln!("kvmu: HLT at CPL 3 rip={rip:#x} bytes={bytes:02x?}");
+                    }
+                    // #GP with a null selector error code, as for a privileged
+                    // instruction executed in ring 3.
+                    if self.inject_exception(13, Some(0)).is_ok() {
+                        self.regs.store_to(&mut *uc);
+                    } else {
+                        self.exit_to_host(uc, Exit::UnknownInstruction { rip, bytes });
+                    }
+                    return;
+                }
                 self.regs.rip = next;
                 self.exit_to_host(uc, Exit::Hlt);
             }
@@ -2725,8 +2763,14 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
     // selector left open.
     // SAFETY: same aliasing argument as the call above.
     IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: same aliasing argument as the `on_trap` call above.
     if unsafe { (*vcpu).pending_exit.is_none() } {
-        unsafe { (*vcpu).arm_sud() };
+        unsafe {
+            (*vcpu).arm_sud();
+            // The trampoline put the *host* FS base back so this handler could
+            // use libc; give the guest its own back before resuming it.
+            Vcpu::set_host_fs_base((*vcpu).sregs.fs_base);
+        }
     }
 }
 

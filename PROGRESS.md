@@ -5,7 +5,7 @@ works, what is a proven dead end, exactly where we are stuck, and what to do
 next. A new session should be able to read this file and resume without
 re-deriving anything.
 
-Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. The boot stalls on a `hlt` executed at CPL 3, which parks the vCPU instead of raising #GP.)
+Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. musl's TLS self-check passes now that the guest FS base is applied, and `/init` issues its first real syscall; the boot stops there, on a SIGSEGV whose signal cannot be delivered.)
 
 ---
 
@@ -861,22 +861,64 @@ kernel is servicing those faults on a properly switched kernel stack.
 
 This is the first time guest userspace has executed under kvmu at all.
 
-### Where it stops now — a `hlt` at a userspace RIP
+### The `hlt` mystery, solved: it was musl's TLS self-check
 
-The VM no longer crashes; it **stalls**. Five `Exit::Hlt` arrive with the guest
-RIP in *userspace* (`0xf8df152e29c`), and `VcpuFd::run()` duly parks the vCPU,
-so the guest never progresses and the run times out.
+The `0xf4` at a userspace RIP was neither a decoder mis-split nor corrupted code.
+Once `Insn::Hlt` raised `#GP` at CPL 3 instead of parking the vCPU, the guest
+kernel delivered the fault to `/init` and printed the instruction bytes itself:
 
-A `hlt` at CPL 3 must raise `#GP`, not halt the machine — so the immediate fix is
-that `Insn::Hlt` has to consult `cpl()` and inject `#GP` (vector 13) rather than
-exiting, exactly as hardware would. That is small.
+```
+Code: ... 64 48 8b 2c 25 00 00 00 00   mov %fs:0x0,%rbp
+          e8 34 7f 00 00               call ...
+          48 39 e8                     cmp %rbp,%rax
+          74 01                        je  +1
+          <f4>                         hlt          <- taken only when they differ
+          48 89 1d d6 a6 06 00         mov %rbx,...
+```
 
-The more interesting question is *why* guest userspace is executing `0xf4` at
-all. Either musl is running code we have corrupted, or the byte is part of an
-instruction the decoder is mis-splitting. Note also ~30k port-I/O exits during
-the run with **no new console output**, which suggests a poll loop somewhere.
-Both want the same next step: dump the bytes at the halting RIP and identify the
-instruction before assuming.
+That is musl checking its own thread pointer: read `%fs:0`, compare against the
+value it installed, and deliberately crash if they disagree. They disagreed
+because `%fs:0` was reading the **host's** TLS -- the FS base was tracked and
+never applied.
+
+Two things worth keeping from this: the `#GP` path is *correct* (the frame showed
+`RIP: 0033:` and `RSP: 002b:`, and the guest ran `asm_exc_general_protection` ->
+`get_signal` -> `do_group_exit` exactly as hardware would), and the ~30k port-I/O
+exits that looked like a poll loop were simply the boot log going out one byte at
+a time. Neither was a bug.
+
+### The guest FS base is applied now
+
+The hard half already existed: `kvmu_signal_trampoline` restores the host FS base
+from the alternate stack in RIP-relative asm *before any Rust runs*, which is
+what makes this safe at all. What was missing was giving the guest its own base:
+`Vcpu::set_host_fs_base()` now does that on guest entry and on every resume from
+the trap handler, and hands the host's back on a VM exit.
+
+Confirmed working: musl's TLS self-check **passes** -- the `hlt` is gone -- and
+`/init` proceeds to issue a real `syscall`.
+
+### Where it stops now — the first reflected syscall
+
+This is a **trade, not a pure win**, and the log shows it: the run gets to the
+first syscall rather than running on, so it now ends with 4 user-mode faults
+instead of 389. Forward in logical progress, shorter in wall-clock.
+
+The guest executes `entry_SYSCALL_64` correctly -- the trace shows it reading
+`cpu_tss_rw + TSS_sp0` through `%gs` (`fault addr=0x10003ea06004`,
+`rip=entry_SYSCALL_64+0xe44`) and then pushing onto the entry stack
+(`fault addr=0x100002ff8`, write, `+0xe4d`). Both faults are serviced. The
+process then dies with `SIGSEGV` **and our handler is never entered** (no
+`DECLINED` line, which is emitted unconditionally), so the signal is arriving
+somewhere it cannot be delivered.
+
+That "handler never entered" signature has appeared before in this project and
+has always meant the *delivery* failed rather than the fault being unhandleable.
+The prime suspect is the alternate stack or FS: the trampoline finds the host FS
+base by masking RSP to the 1MB-aligned alt-stack base and checking a magic word,
+and a signal taken while FS is the guest's is exactly the case that path exists
+for. Verify that the trampoline's magic check actually passes on this path before
+looking anywhere else.
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -1276,27 +1318,27 @@ bare metal (no nested virt exposed to the guest)
 | `TSS.RSP0` and the ring 3 -> ring 0 stack switch | **working** — 89 deliveries in one run |
 | user CS/SS on an exception frame (from STAR) | **working** — was silently breaking the guest's `swapgs` |
 | **guest userspace demand-paging and syscalls** | **working** — 389 user faults, syscalls reflected |
-| **`hlt` executed at CPL 3** | **blocked** — parks the vCPU instead of raising #GP |
+| `hlt` at CPL 3 raises #GP | **working** |
+| guest FS base applied on entry/resume | **working** — musl's TLS self-check passes |
+| **the first reflected `syscall`** | **blocked** — SIGSEGV whose signal cannot be delivered |
 | guest FS base | trampoline restores the *host* base; guest base still not applied |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step — `hlt` at CPL 3, then follow `/init`
+### Next step — why the fatal signal cannot be delivered
 
-1. **`Insn::Hlt` must consult `cpl()`.** At CPL 3 it is `#GP` (vector 13), not a
-   halt. Today it exits, `VcpuFd::run()` parks the vCPU, and the VM stalls
-   forever. Small and unambiguous.
-2. **Then work out why userspace runs `0xf4` at all.** Dump the bytes at the
-   halting RIP (`0xf8df152e29c`) and identify the instruction rather than
-   assuming: either the decoder is mis-splitting something, or musl is executing
-   code we have corrupted. The ~30k port-I/O exits with no new console output in
-   the same run point at a poll loop and may be the same story.
-3. **The guest FS base.** The trampoline already restores the *host* FS before
-   any Rust runs, so the hard half is done; applying the *guest* base on entry is
-   what remains. musl sets up TLS via `arch_prctl(ARCH_SET_FS)` immediately, so
-   anything beyond early startup needs it.
-4. Then `irqfd`/`ioeventfd` pumping for virtio.
+1. **Check the trampoline's magic test on the syscall path.** It masks RSP to the
+   1MB-aligned alternate-stack base and compares `"kvmu"`. If that fails it skips
+   the FS restore, and the first Rust instruction in `on_signal` touches TLS with
+   the *guest's* FS base -- which now actually differs from the host's, where
+   before it was always zero. Log the masked base and the magic word.
+2. **Then check the alternate stack itself.** "Handler never entered" has always
+   meant delivery failed, not that the fault was unhandleable.
+3. Then follow `/init` through its syscalls; `syscall`/`sysret` reflection is
+   built and the entry path demonstrably executes.
+4. Then `irqfd`/`ioeventfd` pumping, which is **not** on the critical path for
+   DoD: the microVM boots from an initramfs with no drives.
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
