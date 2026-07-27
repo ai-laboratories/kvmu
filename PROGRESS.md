@@ -1605,6 +1605,70 @@ corruption reflected back.
 Superseded by the guest declining FSGSBASE, which removes the need to track a
 base the guest can change without trapping at all.
 
+### **Arch Linux boots under kvmu**
+
+The real distro target, not a stand-in. `scripts/make-rootfs-arch.sh` exports
+`archlinux:latest` and builds an ext4 image from it -- no root needed, since
+`docker export` gives a tar and `mke2fs -d` populates through libext2fs. It boots
+with a plain `/init` rather than systemd: the point is to prove Arch *userspace*
+runs, and systemd would test systemd.
+
+```
+kvmu-arch: ======== ARCH LINUX USERSPACE ========
+kvmu-arch: os      : Arch Linux
+kvmu-arch: libc    : ld.so (GNU libc) stable release version 2.43.
+kvmu-arch: bash    : 5.3.15(1)-release
+kvmu-arch: coreutils: ls (GNU coreutils) 9.11
+kvmu-arch: fork/pipe: /usr/bin has 946 entries
+kvmu-arch: gzip    : kvmu
+kvmu-arch: sha256  : 14cc5444a0c8c0d2
+kvmu-arch: ======== DONE ========
+```
+
+The sha256 matches real KVM's byte for byte. A sweep by dynamic-dependency
+count, which is the load the linker actually feels, is **identical under both**:
+
+| binary | shared libs | kvmu |
+|---|---|---|
+| `gzip` | 3 | `gzip 1.14-modified` |
+| `tar` | 4 | `tar (GNU tar) 1.35` |
+| `openssl` | 11 | `OpenSSL 3.6.3` |
+| `gpg` | 13 | `gpg (GnuPG) 2.4.9` |
+| `curl` | 27 | `curl 8.21.0 ... libcurl/8.21.0 OpenSSL/3.6.3` |
+| `pacman` | 42 | Pacman v7.1.0 - libalpm v16.0.1 |
+
+411MB of unpacked distro, 946 binaries in `/usr/bin`, on a 2GB image with 1GB of
+guest RAM.
+
+#### One intermittent failure, unresolved
+
+On the **first** kvmu run, `pacman` (42 shared libraries) died with:
+
+```
+Inconsistency detected by ld.so: dl-version.c: 204:
+  _dl_check_map_versions: Assertion `needed != NULL' failed!
+```
+
+That is glibc's dynamic linker failing symbol-version resolution -- `needed` is
+null when a `DT_NEEDED` entry is not in the link map. It has **not reproduced**
+in the four kvmu boots since, and every other binary including `pacman` itself
+has been correct. Ruled out on the way past: Arch ships no `glibc-hwcaps`
+variants, so it is not kvmu's reduced CPUID steering `ld.so` to a different set
+of libraries.
+
+An intermittent linker failure under load is worse news than a deterministic one
+-- it suggests a race rather than a missing feature, and the timer kick is the
+obvious suspect. Recorded here rather than dismissed because a single sighting
+of memory corruption is still a sighting.
+
+#### A measurement bug worth remembering
+
+The first Arch runs printed `Geeral Public Licese` and `Assertio ... eeded`, and
+it was tempting to read that as UART character loss. It was not: `tr -d '\n'`
+inside a shell heredoc deletes the *literal characters* `\` and `n`, so it ate
+every letter n in the output. Check your own instrument before blaming the
+thing being measured.
+
 ### glibc userspace works, not just musl
 
 Everything up to here ran musl/busybox. A real distro rootfs -- Arch, Debian --
