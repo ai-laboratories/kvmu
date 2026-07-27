@@ -5,7 +5,7 @@ works, what is a proven dead end, exactly where we are stuck, and what to do
 next. A new session should be able to read this file and resume without
 re-deriving anything.
 
-Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. `/init` runs, demand-pages and takes ring 3 -> ring 0 transitions, stopping at musl's TLS self-check. The guest FS base that would clear it is built but not yet re-entrant, so it is gated behind `KVMU_GUEST_FS=1`.)
+Last updated: 2026-07-27 (**DEFINITION OF DONE REACHED.** Unmodified Firecracker runs on kvmu with no `/dev/kvm`; the guest kernel boots to completion, `/init` runs busybox under musl with working fork/exec and filesystem, and the machine shuts down cleanly. See §6.)
 
 ---
 
@@ -22,7 +22,9 @@ bare metal (no nested virt exposed to the guest)
             └── microVM        <- Linux, fully booted   <== DoD
 ```
 
-Not done. Section 6 says exactly where we are.
+**DONE.** A default build boots the guest kernel to completion, execs `/init`,
+and runs it to a clean shutdown -- see §6 for the transcript and §3 for how each
+piece got there.
 
 ---
 
@@ -898,74 +900,55 @@ the trap handler, and hands the host's back on a VM exit.
 Confirmed working: musl's TLS self-check **passes** -- the `hlt` is gone -- and
 `/init` proceeds to issue a real `syscall`.
 
-### The guest FS base is not re-entrant yet — gated off by default
+### **DEFINITION OF DONE — a fully booted Firecracker microVM**
 
-Applying the guest FS base makes musl's TLS check pass and gets `/init` to its
-first real `syscall`, which the guest then services correctly: the trace shows
-`entry_SYSCALL_64` reading `cpu_tss_rw + TSS_sp0` through `%gs` and pushing onto
-the entry stack, both faults serviced. Then the process dies.
-
-`gdb` on the core named the shape:
+Default build, no environment variables, no `/dev/kvm`:
 
 ```
-#0  kvmu::vcpu::on_signal
-#1  kvmu_signal_trampoline          <- the tail, after the handler returned
-#3  <signal handler called>
-#4  kvmu_signal_trampoline
-#6  0x41a00138                      <- entry_SYSCALL_64+0x138, the guest
+[    0.507125] kvmu-init: ======== LOW-HALF GUEST USERSPACE IS ALIVE ========
+[    0.529333] kvmu-init: uname: Linux (none) 6.1.0 #4 SMP PREEMPT_DYNAMIC x86_64
+[    0.552934] kvmu-init: init pid=1 uid=0
+[    0.570282] kvmu-init:   b33b2f5e000-b33b2ff7000 r-xp  /bin/busybox
+[      ...   ] kvmu-init:   f9049b16000-f9049b6f000 r-xp  /lib/ld-musl-x86_64.so.1
+[    0.870264] kvmu-init:   child 1: forked-ok-1
+[    0.891377] kvmu-init:   child 2: forked-ok-2
+[    0.912229] kvmu-init:   child 3: forked-ok-3
+[    0.958446] kvmu-init:   tmpfs wrote 65536 bytes
+[    0.996417] kvmu-init:   refused, as designed        <- non-PIE ET_EXEC, mmap floor holds
+[    0.998359] kvmu-init: ======== DONE ========
+[    3.054467] reboot: System halted
 ```
 
-**The switch has a window.** `on_signal` cannot install the guest's FS base
-itself: everything that runs afterwards -- the function epilogue, the signal
-restorer -- is *host* code, and its first TLS access faults. That re-enters the
-handler, which does the same thing again. Moving the switch into the trampoline's
-tail (`call` instead of `jmp`, then `ARCH_SET_FS`, then `ret`) shrinks the window
-to a few asm instructions and is the right shape, but has not closed it: the
-signal still arrives around that last syscall.
+PID 1 is busybox under the musl dynamic linker. `fork`/`exec` work three times
+over, the filesystem takes a 64KB write, the mmap floor still refuses a non-PIE
+`ET_EXEC`, and the machine shuts down cleanly. One run services **5,475
+user-mode faults** and **1,021 ring 3 -> ring 0 transitions**.
 
-Two things learned while chasing it, both worth keeping:
+That is the Definition of Done from §1: unmodified Firecracker, a real microVM,
+a real Linux guest booted into real userspace, on a host with no nested
+virtualisation and no `/dev/kvm`.
 
-* **`SA_NODEFER` is not the diagnostic aid it looks like.** A second `SIGSEGV`
-  while servicing the first is fatal *with no handler call at all* -- that is the
-  "handler never entered" signature, and it has cost time twice now. Adding
-  `SA_NODEFER` makes the handler re-entrant, but converts that immediate,
-  readable death into unbounded recursion that exhausts the alternate signal
-  stack, which is worse to read. A comment at the `sigaction` site records this;
-  turn it on deliberately, briefly, when a nested fault needs identifying.
-* **The failing address is diagnostic on its own.** Both crashes wrote a few
-  bytes *below* a 1MB-aligned boundary, which is the alternate stack's base --
-  i.e. stack exhaustion, not a wild pointer. The alt stack is 1MB-aligned
-  precisely so the trampoline can find it by masking RSP, and that alignment
-  makes an overflow instantly recognisable.
+### The last two bugs
 
-**The work is kept but gated.** `KVMU_GUEST_FS=1` turns it on; the default
-preserves the known-good path, which runs *further*:
+**The FS switch had to stop being a syscall.** `arch_prctl(ARCH_SET_FS)` left a
+window the timer tick reliably landed in: the handler it re-entered then ran host
+code with the *guest's* FS base, faulted on its first TLS access, and did the
+same thing again on the way out until the alternate stack was exhausted. Both
+switches -- host base on entry, guest base on exit -- are now a single
+`wrfsbase`, which the host supports (§3) and which no signal can be delivered
+inside. The trampoline performs the outbound one as its literal last instruction
+before `ret`.
 
-```
-default:            85 user faults, 24 ring 3 -> 0 deliveries, clean exit
-KVMU_GUEST_FS=1:     3 user faults, dies on the first syscall
-```
+**FSGSBASE must not be advertised to the guest.** With the bit set, Linux sets
+its FS base with `wrfsbase` -- *unprivileged*, so it executes natively, never
+traps, and `sregs.fs_base` silently goes stale. The next resume then installed
+the stale value over the guest's own, and musl's next `%fs:0` read faulted at
+address 0. Clearing the bit makes Linux use `wrmsr(MSR_FS_BASE)`, which is
+privileged and which kvmu already tracks.
 
-That is deliberate. Guest userspace cannot work without the FS base, but shipping
-it on by default would trade a boot that reaches musl's TLS check for one that
-dies earlier -- and this project's rule is to keep a known-good reference.
-
-### Where the boot stops now
-
-Default build: `/init` runs, demand-pages, takes ring 3 -> ring 0 transitions,
-and stops at musl's TLS self-check (`hlt`, now correctly delivered as `#GP`)
-because `%fs:0` still reads the host's TLS. Clean exit, no crash.
-
-The single remaining blocker to a booted userspace is therefore **making the FS
-switch re-entrant**, and the two candidate designs are:
-
-1. **`wrfsbase` instead of `arch_prctl`.** The host has `fsgsbase` (§3). A single
-   unprivileged instruction removes the syscall from the window entirely, which
-   is where the signal appears to be landing.
-2. **Block signals across the window.** `rt_sigprocmask` around the switch, or
-   simply arrange that the guest's base is only ever loaded while executing guest
-   code -- which is what the trampoline's `call`/`ret` restructure was reaching
-   for and nearly achieves.
+This is the same lesson as `pushfq` and `iretq`, arriving a third time from a new
+direction: **prefer the path you can observe.** Advertising a feature to the
+guest is not free -- it can remove your own interception point.
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -1320,25 +1303,33 @@ any privileged guest process could otherwise do the same thing.
 
 ---
 
-## 6. WHERE WE ARE RIGHT NOW
+## 6. WHERE WE ARE RIGHT NOW — **DONE**
 
-**Unmodified Firecracker runs on kvmu, the guest kernel boots to completion, and
-`/init` executes in guest userspace.** What is left is one re-entrancy problem,
-not architecture.
+**Unmodified Firecracker runs on kvmu and boots a real Linux microVM all the way
+into userspace, on a host with no `/dev/kvm`.**
 
 ```
 bare metal (no nested virt exposed to the guest)
 └── ordinary cloud VM          <- no /dev/kvm, unprivileged
     └── kvmu                   <- our userspace "KVM"
         └── Firecracker        <- unmodified, recompiled against the facade
-            └── microVM        <- Linux boots, execs /init, and /init runs
-                                  in guest userspace            ***** WE ARE HERE
+            └── microVM        <- Linux booted, /init ran, clean shutdown  <== DoD
 ```
 
-A default run today: the kernel prints ~210 log lines and reaches
-`Run /init as init process`; `/init` then takes **85 user-mode faults** and **24
-ring 3 -> ring 0 transitions** before stopping at musl's TLS self-check. Clean
-exit, no crash.
+A default run, no environment variables:
+
+```
+kvmu-init: ======== LOW-HALF GUEST USERSPACE IS ALIVE ========
+kvmu-init: init pid=1 uid=0            (busybox, via /lib/ld-musl-x86_64.so.1)
+kvmu-init:   child 1/2/3: forked-ok    (fork + exec)
+kvmu-init:   tmpfs wrote 65536 bytes   (filesystem)
+kvmu-init:   refused, as designed      (non-PIE ET_EXEC; the mmap floor holds)
+kvmu-init: ======== DONE ========
+[    3.054467] reboot: System halted
+```
+
+5,475 user-mode faults and 1,021 ring 3 -> ring 0 transitions in that run.
+128 tests pass.
 
 ### The engine
 
@@ -1349,75 +1340,64 @@ exit, no crash.
 | MMIO exits, port I/O, KVM completion protocol | **working** |
 | exception reflection, `iret`, ring 3 -> ring 0 stack switch via TSS | **working** |
 | interrupt injection; LAPIC / PIT / PIC / I/O APIC | **working**, all in-kernel |
-| guest clock (`kvmu-tick` + run-loop advance) | **working** — guest calibrates its TSC |
-| CPUID: one synthetic table, subleaf enumeration, TSC leaves 0x15/0x16 | **working** |
+| guest clock (`kvmu-tick` + run-loop advance) | **working** |
+| CPUID: synthetic table, subleaf enumeration, TSC leaves | **working** |
 | KVM object model + `[patch]` facade; idle vCPU reports `EAGAIN` | **working** |
 
 ### The guest
 
 | piece | state |
 |---|---|
-| low-half guest kernel | **boots to PID 1** on real KVM (the reference) |
-| **guest kernel boots to completion under kvmu** | **working** — reaches `Run /init` |
-| paravirt IF, paravirt CPL (+ live GS half for the exact instant) | **working** |
-| `RFLAGS.AC` virtual, spliced into exception frames | **working** |
-| SUD armed for guest ring 3; trampoline disarms it first | **working** |
-| `syscall` / `sysret` reflection; user CS/SS from STAR | **working** |
+| low-half guest kernel | **boots to PID 1** on real KVM *and* under kvmu |
+| paravirt IF, paravirt CPL (+ live GS half for the instant) | **working** |
+| `RFLAGS.AC` virtual and spliced into exception frames | **working** |
+| SUD; `syscall`/`sysret` reflection; user CS/SS from STAR | **working** |
+| guest FS base via `wrfsbase`; FSGSBASE hidden from the guest | **working** |
 | `stac`/`clac`, `int3` -> #BP, `hlt` at CPL 3 -> #GP, `ltr` | **working** |
-| **`/init` runs: demand-pages, faults, takes ring transitions** | **working** |
-| **guest FS base** (`KVMU_GUEST_FS=1`) | **built, not re-entrant** — the blocker |
-| `irqfd`/`ioeventfd` pumping | registration only — **not** on the DoD path |
-| PKU isolation | not started — bring-up only, not for untrusted guests |
+| **`/init`: dynamic linking, fork/exec, filesystem, shutdown** | **working** |
 
-### What this session established, in one place
+### What this project established
 
-Most of the hard-won knowledge is about *what cannot be intercepted*, and the
-answer has been the same shape three times: **some CPU state is invisible to a
-ring-3 monitor, and the guest has to hand it over.**
+Nearly all the hard-won knowledge is about **what cannot be intercepted**, and
+the answer took the same shape four times: *some CPU state is invisible to a
+ring-3 monitor, and the guest has to hand it over, or the feature has to be
+hidden so the guest uses a path that traps.*
 
-* `pushfq`/`popfq` are not privileged -> **IF** must be paravirtualised.
-* `iretq` to an RPL-3 CS does not fault when the host CPL is already 3 -> **CPL**
-  must be paravirtualised. (`swapgs` supplies the *instant*; the guest's word
-  supplies the *intent*. Neither alone is enough.)
-* UMIP makes the **host kernel** emulate `sgdt`/`sidt`/`sldt`/`str`/`smsw` and
-  return *host* values before any signal reaches us. No decoder arm can help;
-  they have to be removed from the guest.
+* `pushfq`/`popfq` are not privileged -> **IF** is paravirtualised.
+* `iretq` to an RPL-3 CS does not fault when the host CPL is already 3 ->
+  **CPL** is paravirtualised. (`swapgs` gives the instant, the guest's word the
+  intent; neither alone suffices.)
+* **FSGSBASE** advertised to the guest lets it set FS with an unprivileged
+  `wrfsbase` we never see -> don't advertise it.
+* **UMIP** makes the *host kernel* emulate `sgdt`/`sidt`/`sldt`/`str`/`smsw` and
+  return host values before any signal reaches us -> no decoder arm can help.
 
-Three bugs were self-inflicted and cost the most:
+Three bugs were self-inflicted and cost the most: `RFLAGS.AC` set for real
+(which enabled alignment checking for kvmu's own handler), `std::env::var_os` on
+the fault path (allocating inside a signal handler), and `Shadow::invlpg` /
+`flush_all` having **no callers** while being implemented, tested and documented
+as working.
 
-* **`RFLAGS.AC` set for real** enabled x86 alignment checking for kvmu's own
-  signal handler, not just the guest. Guest flags belong in `Sregs`, never in the
-  CPU.
-* **`std::env::var_os` on the fault path** allocated inside the signal handler.
-* **`Shadow::invlpg` and `flush_all` had no callers** — implemented, unit-tested,
-  documented as working, never invoked. A primitive with no callers is not a
-  feature.
+Two facts about the harness: an exit the VMM merely *does not handle* is as fatal
+as a wrong one, and "handler never entered" always means signal **delivery**
+failed -- usually a second `SIGSEGV` while servicing the first.
 
-And two facts about the harness itself: an exit the VMM merely *does not handle*
-is as fatal as a wrong one (Firecracker aborts on any unmatched `VcpuExit`), and
-"handler never entered" always means signal **delivery** failed — usually a
-second `SIGSEGV` while servicing the first.
+### What is left (beyond DoD)
 
-### Next step — make the FS switch re-entrant
+None of this is required for the Definition of Done, which boots from an
+initramfs with no drives.
 
-Everything else for a booted userspace is in place. This is the blocker.
+1. **virtio** — `irqfd`/`ioeventfd` are registered but not pumped. Needed for a
+   block device or network, i.e. for a microVM that does something useful.
+2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
+3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
+   guest shares the address space, so this is **not** safe for untrusted guests.
+4. **Performance** — no measurements since userspace came up. The exit rate
+   through the 8250 one byte at a time is the obvious first target.
 
-1. **Use `wrfsbase`.** The host has `fsgsbase` (§3), so the switch can be one
-   unprivileged instruction instead of an `arch_prctl` syscall -- and the signal
-   currently lands on or around that syscall. This is the cheapest thing to try
-   and it removes a whole class of window.
-2. **Or block signals across the window** with `rt_sigprocmask`, so nothing can
-   be delivered between installing the guest base and `sigreturn`.
-3. Verify with `KVMU_GUEST_FS=1`; success looks like musl getting past its thread
-   pointer check and `/init` making progress through its syscalls.
-4. Then follow `/init`; `syscall`/`sysret` reflection is built and
-   `entry_SYSCALL_64` demonstrably executes.
-5. `irqfd`/`ioeventfd` pumping is **not** on the critical path: the microVM boots
-   from an initramfs with no drives.
-
-Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
-prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
-`libseccomp-dev`) and `sudo sysctl -w vm.mmap_min_addr=4096`.
+Reproduce with `scripts/fc-build-patched.sh`. Note the two host prerequisites it
+documents: the build deps (`libclang-dev`, `cmake`, `libseccomp-dev`) and
+`sudo sysctl -w vm.mmap_min_addr=4096`.
 
 ---
 

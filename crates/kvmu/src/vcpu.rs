@@ -235,30 +235,10 @@ fn debug_enabled() -> bool {
     DEBUG_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Is the guest FS base applied? Off by default.
-///
-/// Applying it is *required* for guest userspace -- musl reads its thread
-/// pointer from `%fs:0` -- but the switch is not yet re-entrant: a fault taken
-/// while the guest's base is loaded re-enters the handler before the trampoline
-/// can put the host's back, and that second fault is fatal. Until that is
-/// solved, the default keeps the known-good path, which runs much further into
-/// `/init` before dying on musl's TLS self-check. Set `KVMU_GUEST_FS=1` to work
-/// on it.
-static GUEST_FS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-fn guest_fs_enabled() -> bool {
-    GUEST_FS_ON.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Publish the debug flag. Host context only.
 fn init_debug_flag() {
     DEBUG_ON.store(
         std::env::var_os("KVMU_DEBUG").is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    GUEST_FS_ON.store(
-        std::env::var_os("KVMU_GUEST_FS").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -370,10 +350,8 @@ core::arch::global_asm!(
     "andq $-0x100000, %rax",               // base of the 1MB-aligned alt stack
     "cmpl $0x6b766d75, (%rax)",            // "kvmu"
     "jne 2f",
-    "movq 8(%rax), %rsi",                  // saved host FS base
-    "movl $0x1002, %edi",                  // ARCH_SET_FS
-    "movl $158, %eax",                     // __NR_arch_prctl
-    "syscall",
+    "movq 8(%rax), %rax",                  // saved host FS base
+    "wrfsbase %rax",                       // one instruction, no syscall
     "2:",
     "popq %rdx",
     "popq %rsi",
@@ -385,13 +363,17 @@ core::arch::global_asm!(
     "addq $8, %rsp",
     // Hand the guest its FS base back as the very last thing before returning
     // to the restorer, so no host instruction ever executes with it loaded.
-    "movq {pending_fs}(%rip), %rsi",
-    "cmpq $-1, %rsi",
+    //
+    // `wrfsbase`, not `arch_prctl`: a single unprivileged instruction, with no
+    // syscall for a signal to be delivered on. The syscall version left a window
+    // the tick reliably landed in, and the handler it re-entered then ran host
+    // code with the guest's FS -- faulting on its first TLS access, and doing it
+    // again on the way out, until the alternate stack was exhausted.
+    "movq {pending_fs}(%rip), %rax",
+    "cmpq $-1, %rax",
     "je 3f",
     "movq $-1, {pending_fs}(%rip)",
-    "movl $0x1002, %edi",                  // ARCH_SET_FS
-    "movl $158, %eax",                     // __NR_arch_prctl
-    "syscall",
+    "wrfsbase %rax",
     "3:",
     "ret",
     handler = sym on_signal,
@@ -1113,9 +1095,7 @@ impl Vcpu {
                 // Hand GS back to the host, and let host code use `cpuid`
                 // again, before any VMM code runs on this thread.
                 Self::set_host_gs_base(0);
-                if guest_fs_enabled() {
-                    Self::set_host_fs_base(HOST_FS.with(|f| f.get()));
-                }
+                Self::set_host_fs_base(HOST_FS.with(|f| f.get()));
                 if self.cpuid_faulting {
                     Self::set_cpuid_faulting(false);
                 }
@@ -1129,9 +1109,7 @@ impl Vcpu {
             // The guest owns GS, and must not see the host CPU, for as long as
             // it is running.
             Self::set_host_gs_base(self.sregs.gs_base);
-            if guest_fs_enabled() {
-                Self::set_host_fs_base(self.sregs.fs_base);
-            }
+            Self::set_host_fs_base(self.sregs.fs_base);
             if self.cpuid_faulting {
                 Self::set_cpuid_faulting(true);
             }
@@ -1320,8 +1298,11 @@ impl Vcpu {
     /// `%fs:0` and compares it against the value it installed, executing `hlt`
     /// when they disagree -- which is exactly how `/init` was dying.
     fn set_host_fs_base(v: u64) {
-        // SAFETY: ARCH_SET_FS only writes this thread's FS base.
-        unsafe { arch_prctl(ARCH_SET_FS, v as libc::c_ulong) };
+        // `wrfsbase` rather than `arch_prctl`: unprivileged, one instruction,
+        // and -- the point -- no syscall for a signal to land on. The host has
+        // `fsgsbase` (§3), which this design already relies on.
+        // SAFETY: writes this thread's FS base and nothing else.
+        unsafe { core::arch::asm!("wrfsbase {}", in(reg) v, options(nostack, preserves_flags)) };
     }
 
     fn set_host_gs_base(v: u64) {
@@ -2630,9 +2611,19 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
         e(0x4, 3, 0x0000_0000, 0, 0, 0),
         // Leaf 6: thermal and power management. Nothing offered.
         e(0x6, 0, 0, 0, 0, 0),
-        // Leaf 7 subleaf 0: extended features. FSGSBASE is advertised because
-        // the host has it; SMEP and SMAP because the shadow MMU enforces both.
-        e(0x7, 0, 0, (1 << 0) | (1 << 7) | (1 << 20), 0, 0),
+        // Leaf 7 subleaf 0: SMEP (7) and SMAP (20), because the shadow MMU
+        // enforces both.
+        //
+        // FSGSBASE (bit 0) is deliberately **not** advertised, even though the
+        // host has it and kvmu itself uses `wrfsbase`. A guest told it has
+        // FSGSBASE sets its FS base with `wrfsbase`, which is *unprivileged*:
+        // it executes natively, never traps, and `sregs.fs_base` silently goes
+        // stale -- so the next resume installs the old value over the guest's
+        // and its very next `%fs:0` read faults at address 0. Without the bit,
+        // Linux uses `wrmsr(MSR_FS_BASE)`, which is privileged and which we
+        // already track. Same reasoning as IF and CPL: prefer the path we can
+        // observe.
+        e(0x7, 0, 0, (1 << 7) | (1 << 20), 0, 0),
         // Leaf 0xA: performance monitoring. Version 0 == none available.
         e(0xa, 0, 0, 0, 0, 0),
         // Leaf 0xB: extended topology. One thread per core, one core, so the
@@ -2828,12 +2819,10 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
         unsafe { (*vcpu).arm_sud() };
         // Ask the trampoline to restore the guest's FS base on its way out. It
         // must not happen here -- see PENDING_GUEST_FS.
-        if guest_fs_enabled() {
-            PENDING_GUEST_FS.store(
-                unsafe { (*vcpu).sregs.fs_base },
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        PENDING_GUEST_FS.store(
+            unsafe { (*vcpu).sregs.fs_base },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
