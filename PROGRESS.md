@@ -1382,6 +1382,56 @@ Two facts about the harness: an exit the VMM merely *does not handle* is as fata
 as a wrong one, and "handler never entered" always means signal **delivery**
 failed -- usually a second `SIGSEGV` while servicing the first.
 
+### Performance against real KVM — measured
+
+`scripts/bench-kvm-vs-kvmu.sh`. Same `vmlinux`, same initramfs, both ways: the
+paravirt patches are gated on kvmu's CPUID signature, so under real KVM the guest
+takes the native path and never knows kvmu exists. Best of 3, host wall-clock to
+`/init`'s DONE marker.
+
+| | wall best | wall mean | host cpu | peak rss |
+|---|---|---|---|---|
+| stock Firecracker + `/dev/kvm` | 0.69 s | 0.82 s | 0.76 s | **65 MB** |
+| kvmu | 4.73 s | 5.39 s | 4.61 s | **1027 MB** |
+
+**kvmu takes ~6.9x the wall time and ~16x the memory.**
+
+Note the guest's *own* printk timestamps say 0.62s vs 0.75s -- nearly equal --
+and that is **not** a usable number: under kvmu the guest derives its timebase
+differently and marks its TSC unstable mid-boot, so it under-reports its own
+elapsed time. Measure from outside.
+
+Where the time goes, counted over one boot:
+
+| event | count |
+|---|---|
+| **shadow-MMU faults** | **207,763** |
+| port-I/O exits (console: 2 per byte) | 38,408 |
+| exception injections | 1,098 |
+| ring 3 -> ring 0 transitions | 1,021 |
+| CPUID | 405 |
+
+Faults outnumber console exits 5:1, and at a few microseconds each for signal
+delivery plus a page-table walk plus one `mmap` they account for essentially the
+whole gap. The console is the obvious suspect and is **not** the problem.
+
+The two concrete targets, in order:
+
+1. **A CR3 write flushes the entire shadow window.** `write_cr` calls
+   `flush_all()`, which `PROT_NONE`s the whole 64TB reservation, so every
+   address-space switch discards the *kernel* mappings too -- text, direct map,
+   vmalloc, vmemmap -- and the guest re-faults on all of them. Linux shares those
+   across every address space, and in the low-half layout they are disjoint from
+   the user range, so only `[512GB, 16TB)` actually needs dropping. This is where
+   the 200k faults come from.
+2. **`adopt_region` copies the whole region.** It reads every page of the VMM's
+   mapping and writes it into the memfd, materialising all of guest RAM at
+   startup -- twice, since reading the anonymous source faults it in as well.
+   That is the 1GB RSS. `mincore` says which pages are actually resident; the
+   rest are zero and need not be touched.
+
+Neither is architectural. Both are single-file changes.
+
 ### What is left (beyond DoD)
 
 None of this is required for the Definition of Done, which boots from an
@@ -1392,8 +1442,10 @@ initramfs with no drives.
 2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
 3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.
-4. **Performance** — no measurements since userspace came up. The exit rate
-   through the 8250 one byte at a time is the obvious first target.
+4. **Performance** — measured: **6.9x** real KVM on wall time, **16x** on
+   memory. The bottleneck is *not* the console but the 200k shadow-MMU faults
+   caused by flushing the whole window on every CR3 write; see above for the two
+   fixes.
 
 Reproduce with `scripts/fc-build-patched.sh`. Note the two host prerequisites it
 documents: the build deps (`libclang-dev`, `cmake`, `libseccomp-dev`) and
