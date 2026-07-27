@@ -442,6 +442,34 @@ struct IrqState {
     pending: [std::sync::atomic::AtomicU64; 4],
 }
 
+/// Device interrupt lines waiting to be routed, one bit per GSI.
+///
+/// An `irqfd` is written by whichever thread owns the device, but turning a GSI
+/// into a vector needs the I/O APIC, which lives in `Vcpu` and belongs to the
+/// vCPU thread. So the poller only sets a bit here and kicks; the vCPU drains
+/// it at its own delivery points. Same shape as [`IrqLine`], and lock-free for
+/// the same reason -- it is read from the signal handler.
+#[derive(Clone, Default)]
+pub struct GsiLine(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl GsiLine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Assert `gsi`. Safe from any thread.
+    pub fn raise(&self, gsi: u32) {
+        if gsi < 64 {
+            self.0.fetch_or(1u64 << gsi, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Take everything pending, leaving the set empty.
+    pub fn take(&self) -> u64 {
+        self.0.swap(0, std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl IrqLine {
     pub fn new() -> Self {
         Self::default()
@@ -874,6 +902,8 @@ pub struct Vcpu {
     cpuid_faulting: bool,
     /// Syscall User Dispatch has been armed on the running thread.
     sud_enabled: bool,
+    /// Device interrupt lines raised by an `irqfd` poller on another thread.
+    gsi: GsiLine,
     /// Guest-physical address of the paravirt IF word the guest published via
     /// [`MSR_KVMU_PV_IRQ`], if it has. Layout at that address:
     ///
@@ -922,6 +952,7 @@ impl Vcpu {
             pending_mmio_read: None,
             cpuid_faulting: false,
             sud_enabled: false,
+            gsi: GsiLine::new(),
             pv_irq_gpa: None,
         });
         v.install_signal_handlers();
@@ -1389,6 +1420,11 @@ impl Vcpu {
         Ok(())
     }
 
+    /// A clone of this vCPU's device-interrupt line, for an `irqfd` poller.
+    pub fn gsi_line(&self) -> GsiLine {
+        self.gsi.clone()
+    }
+
     /// A clone of this vCPU's interrupt line, for a timer thread or irqchip.
     pub fn irq_line(&self) -> IrqLine {
         self.irq.clone()
@@ -1465,6 +1501,16 @@ impl Vcpu {
     /// is delivered at the vCPU's next delivery point.
     pub fn advance_clock(&mut self, now_ns: u64) -> Option<u8> {
         self.clock_ns = now_ns;
+
+        // Route anything an `irqfd` poller asserted since we last looked. It can
+        // only set a bit -- the GSI -> vector mapping lives in the I/O APIC,
+        // which is ours.
+        let mut pending = self.gsi.take();
+        while pending != 0 {
+            let gsi = pending.trailing_zeros();
+            pending &= pending - 1;
+            self.raise_gsi(gsi as usize);
+        }
 
         // The 8254's channel-0 output is wired to *both* interrupt controllers,
         // and which one is listening depends on how far the guest has got:

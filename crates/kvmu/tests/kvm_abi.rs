@@ -318,3 +318,74 @@ fn a_parked_vcpu_wakes_on_an_interrupt() {
         "an interrupt must wake a parked vCPU and let it run on past its hlt"
     );
 }
+
+/// An armed `ioeventfd` must retire a matching write *inside* kvmu -- the whole
+/// point of the mechanism is that virtio's queue-notify becomes an eventfd
+/// wakeup instead of a round trip out to the VMM and back.
+#[test]
+fn an_armed_ioeventfd_retires_a_write_without_exiting() {
+    let (mut vcpu, _hva) = firecracker_setup(7);
+
+    // SAFETY: a plain non-blocking eventfd.
+    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+    assert!(efd >= 0, "eventfd");
+    vcpu.vm().register_ioevent(efd, 0xd000_0000, None, false).expect("register");
+
+    // movabs $data_gva,%rbx ; mov $0xabcd,%eax ; mov %eax,(%rbx) ; hlt
+    let base = vcpu.vcpu().shadow().unwrap().base();
+    let data_gva = base + 0x30_0000;
+    let mut code = vec![0x48, 0xbb];
+    code.extend_from_slice(&data_gva.to_le_bytes());
+    code.extend_from_slice(&[0xb8, 0xcd, 0xab, 0x00, 0x00]); // mov $0xabcd,%eax
+    code.extend_from_slice(&[0x89, 0x03, 0xf4]); //             mov %eax,(%rbx) ; hlt
+    prepare(&mut vcpu, &code);
+    vcpu.vcpu()
+        .mem
+        .write_int(PT + ((data_gva >> 12) & 0x1ff) * 8, 8, 0xd000_0000 | PTE_P | PTE_RW)
+        .unwrap();
+
+    // No MmioWrite reaches the VMM: the guest runs straight on into its `hlt`
+    // and parks, which reports EAGAIN.
+    assert!(vcpu.run().is_err(), "the write must not surface as an exit");
+    assert!(vcpu.is_halted(), "the guest should have run on to its hlt");
+
+    // ...and the device thread was woken.
+    let mut buf: u64 = 0;
+    // SAFETY: reading the 8-byte counter an eventfd provides.
+    let n = unsafe { libc::read(efd, &mut buf as *mut u64 as *mut libc::c_void, 8) };
+    assert_eq!(n, 8, "eventfd should have been signalled");
+    assert_eq!(buf, 1, "exactly one notification");
+    // SAFETY: our own fd.
+    unsafe { libc::close(efd) };
+}
+
+/// A datamatch that does not match must *not* be swallowed -- `datamatch: 0` is
+/// a real value (virtio queue 0), which is why the registry stores an `Option`
+/// rather than using 0 as a sentinel.
+#[test]
+fn an_ioeventfd_with_a_different_datamatch_still_exits() {
+    let (mut vcpu, _hva) = firecracker_setup(8);
+
+    // SAFETY: a plain non-blocking eventfd.
+    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+    vcpu.vm().register_ioevent(efd, 0xd000_0000, Some(0x1234), false).expect("register");
+
+    let base = vcpu.vcpu().shadow().unwrap().base();
+    let data_gva = base + 0x30_0000;
+    let mut code = vec![0x48, 0xbb];
+    code.extend_from_slice(&data_gva.to_le_bytes());
+    code.extend_from_slice(&[0xb8, 0xcd, 0xab, 0x00, 0x00]); // mov $0xabcd,%eax
+    code.extend_from_slice(&[0x89, 0x03, 0xf4]);
+    prepare(&mut vcpu, &code);
+    vcpu.vcpu()
+        .mem
+        .write_int(PT + ((data_gva >> 12) & 0x1ff) * 8, 8, 0xd000_0000 | PTE_P | PTE_RW)
+        .unwrap();
+
+    match vcpu.run().expect("run") {
+        VcpuExit::MmioWrite(addr, _) => assert_eq!(addr, 0xd000_0000),
+        other => panic!("expected MmioWrite, got {other:?}"),
+    }
+    // SAFETY: our own fd.
+    unsafe { libc::close(efd) };
+}

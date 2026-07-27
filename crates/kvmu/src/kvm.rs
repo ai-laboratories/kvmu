@@ -213,7 +213,10 @@ struct VmState {
     tss_address: u64,
     /// Registered `irqfd`s: eventfd -> GSI.
     irqfds: Vec<(RawFd, u32)>,
-    ioeventfds: Vec<(RawFd, u64, u64)>,
+    /// Registered `ioeventfd`s: `(eventfd, address, datamatch, is_pio)`.
+    /// `datamatch: None` fires on any write, as `KVM_IOEVENTFD_FLAG_DATAMATCH`
+    /// being clear does.
+    ioeventfds: Vec<(RawFd, u64, Option<u64>, bool)>,
     /// Bumped on every memory-map change, so a vCPU can tell its view is stale.
     generation: u64,
 }
@@ -281,8 +284,14 @@ impl VmFd {
     }
 
     /// `KVM_IOEVENTFD`: a guest write to `addr` signals `fd` without an exit.
-    pub fn register_ioevent(&self, fd: RawFd, addr: u64, datamatch: u64) -> Result<(), KvmError> {
-        self.inner.lock().unwrap().ioeventfds.push((fd, addr, datamatch));
+    pub fn register_ioevent(
+        &self,
+        fd: RawFd,
+        addr: u64,
+        datamatch: Option<u64>,
+        pio: bool,
+    ) -> Result<(), KvmError> {
+        self.inner.lock().unwrap().ioeventfds.push((fd, addr, datamatch, pio));
         Ok(())
     }
 
@@ -334,6 +343,7 @@ impl VmFd {
             halted: false,
             completion_pending: false,
             tick_stop: None,
+            irqfd_poller: None,
         };
         fd.sync_memory()?;
         Ok(fd)
@@ -427,6 +437,8 @@ pub struct VcpuFd {
     completion_pending: bool,
     /// Stop flag for the tick thread, cleared when this vCPU is dropped.
     tick_stop: Option<Arc<AtomicBool>>,
+    /// Stop flag for the `irqfd` poller.
+    irqfd_poller: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for VcpuFd {
@@ -527,6 +539,112 @@ impl VcpuFd {
         });
     }
 
+    /// The VM this vCPU belongs to, for registering devices against it.
+    pub fn vm(&self) -> VmFd {
+        VmFd { inner: self.vm.clone() }
+    }
+
+    /// Does a guest write hit a registered `ioeventfd`? If so, signal it and
+    /// tell the caller not to exit.
+    ///
+    /// This is the whole point of an ioeventfd: virtio's queue-notify write
+    /// becomes an eventfd wakeup for the device thread instead of a round trip
+    /// out to the VMM and back. Without it every notify is a full exit, which is
+    /// why `irqfd`/`ioeventfd` had to exist before a block device was viable.
+    fn ioeventfd_hit(&self, addr: u64, pio: bool, value: u64) -> bool {
+        let regs = {
+            let vm = self.vm.lock().unwrap();
+            vm.ioeventfds.clone()
+        };
+        for (fd, a, dm, is_pio) in regs {
+            if a != addr || is_pio != pio {
+                continue;
+            }
+            // No datamatch means any write fires, exactly as a clear
+            // KVM_IOEVENTFD_FLAG_DATAMATCH does.
+            if dm.is_some_and(|d| d != value) {
+                continue;
+            }
+            let one: u64 = 1;
+            // SAFETY: writing the 8-byte counter an eventfd expects.
+            unsafe {
+                libc::write(fd, &one as *const u64 as *const libc::c_void, 8);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Start the thread that turns `irqfd` writes into guest interrupts.
+    ///
+    /// Real KVM does this inside the kernel, so a VMM never polls its own
+    /// irqfds -- it just writes them and expects an interrupt to appear. The
+    /// poller re-reads the registration list each pass so devices added after
+    /// the vCPU started are picked up.
+    fn start_irqfd_poller(&mut self) {
+        if self.irqfd_poller.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.irqfd_poller = Some(stop.clone());
+
+        let vm = self.vm.clone();
+        let gsi = self.vcpu.gsi_line();
+        let pid = std::process::id() as i64;
+        // SAFETY: gettid cannot fail.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+
+        let _ = std::thread::Builder::new().name("kvmu-irqfd".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let fds: Vec<(RawFd, u32)> = {
+                    let vm = vm.lock().unwrap();
+                    vm.irqfds.clone()
+                };
+                if fds.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                let mut pfds: Vec<libc::pollfd> = fds
+                    .iter()
+                    .map(|(fd, _)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 })
+                    .collect();
+                // A short timeout rather than an indefinite wait, so a
+                // registration made after this pass is still noticed promptly.
+                // SAFETY: poll over a slice we own.
+                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 10) };
+                if n <= 0 {
+                    continue;
+                }
+                let mut raised = false;
+                for (i, p) in pfds.iter().enumerate() {
+                    if p.revents & libc::POLLIN == 0 {
+                        continue;
+                    }
+                    let mut buf: u64 = 0;
+                    // Drain the counter; the count itself does not matter, an
+                    // edge does.
+                    // SAFETY: reading the 8-byte counter an eventfd provides.
+                    unsafe {
+                        libc::read(p.fd, &mut buf as *mut u64 as *mut libc::c_void, 8);
+                    }
+                    gsi.raise(fds[i].1);
+                    raised = true;
+                }
+                if raised {
+                    // SAFETY: signalling a thread in our own process.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_tgkill,
+                            pid,
+                            tid,
+                            crate::vcpu::KICK_SIGNAL as i64,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     /// `KVM_RUN`.
     ///
     /// `Hlt` is handled the way real KVM does -- the vCPU parks rather than
@@ -536,6 +654,7 @@ impl VcpuFd {
     pub fn run(&mut self) -> Result<VcpuExit<'_>, KvmError> {
         self.sync_memory()?;
         self.start_tick_thread();
+        self.start_irqfd_poller();
 
         // Apply the answer to a preceding `IoIn` / `MmioRead`. Without this the
         // guest re-reads whatever it had before -- and a kernel polling the
@@ -592,12 +711,20 @@ impl VcpuFd {
                         self.completion_pending = true;
                         return Ok(VcpuExit::IoIn(port, &mut self.io_data[..size as usize]));
                     }
+                    // An armed ioeventfd retires the write here; the device
+                    // thread wakes and the guest never leaves kvmu.
+                    if self.ioeventfd_hit(port as u64, true, value as u64) {
+                        continue;
+                    }
                     return Ok(VcpuExit::IoOut(port, &self.io_data[..size as usize]));
                 }
                 Exit::Mmio { gpa, size, write, value } => {
                     self.io_len = size as usize;
                     self.io_data = value.to_le_bytes();
                     if write {
+                        if self.ioeventfd_hit(gpa, false, value) {
+                            continue;
+                        }
                         return Ok(VcpuExit::MmioWrite(gpa, &self.io_data[..size as usize]));
                     }
                     self.completion_pending = true;
@@ -878,7 +1005,7 @@ mod tests {
         let kvm = Kvm::new().unwrap();
         let vm = kvm.create_vm().unwrap();
         vm.register_irqfd(7, 5).unwrap();
-        vm.register_ioevent(9, 0xd000_0000, 0).unwrap();
+        vm.register_ioevent(9, 0xd000_0000, Some(0), false).unwrap();
         assert_eq!(vm.irqfds(), vec![(7, 5)]);
         assert_eq!(vm.inner.lock().unwrap().ioeventfds.len(), 1);
     }
@@ -886,7 +1013,7 @@ mod tests {
 
 impl Drop for VcpuFd {
     fn drop(&mut self) {
-        if let Some(stop) = self.tick_stop.take() {
+        for stop in [self.tick_stop.take(), self.irqfd_poller.take()].into_iter().flatten() {
             stop.store(true, Ordering::Relaxed);
         }
     }

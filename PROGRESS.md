@@ -1382,6 +1382,41 @@ Two facts about the harness: an exit the VMM merely *does not handle* is as fata
 as a wrong one, and "handler never entered" always means signal **delivery**
 failed -- usually a second `SIGSEGV` while servicing the first.
 
+### virtio pumping — `irqfd` and `ioeventfd` are live
+
+Both were registered and then ignored: `register_irqfd` pushed `(fd, gsi)` onto a
+list nothing polled, and `register_ioevent` recorded a triple nothing consulted.
+Real KVM does both **in the kernel**, so a VMM never polls its own irqfds -- it
+writes them and expects an interrupt to appear.
+
+* **`ioeventfd`.** A guest write is matched against the registry *inside* kvmu:
+  on a hit the eventfd is signalled and the guest resumes without an exit. That
+  is the entire point -- virtio's queue-notify write becomes an eventfd wakeup
+  for the device thread instead of a round trip out to the VMM and back.
+* **`irqfd`.** A `kvmu-irqfd` thread polls the registered eventfds and asserts
+  the corresponding GSI. It cannot route the interrupt itself: GSI -> vector is
+  the I/O APIC's job and the I/O APIC belongs to the vCPU thread. So it sets a
+  bit in a new lock-free `GsiLine` and kicks, and the vCPU drains it in
+  `advance_clock()` -- the same split the timer already uses, and for the same
+  reason.
+
+Two details that are easy to get wrong and are handled:
+
+* **`datamatch: 0` is a real value**, not "no datamatch" -- virtio queue 0
+  exists. `kvm-ioctls` distinguishes them by the *type*: `NoDatamatch` is a
+  zero-sized type, so `size_of::<T>() == 0` means the flag is clear. The facade
+  mirrors that exactly and the registry stores an `Option<u64>`.
+* **PIO and MMIO addresses are separate spaces.** The facade was collapsing
+  `IoEventAddress::Pio` and `::Mmio` into one number; port 0x40 and GPA 0x40 are
+  not the same thing.
+
+Covered by two tests: an armed ioeventfd retires a matching write without any
+exit reaching the VMM *and* signals the fd, and a non-matching datamatch still
+produces the `MmioWrite`.
+
+This is what a block device needs. It changes nothing for the current initramfs
+boot, which has no virtio devices at all.
+
 ### Performance against real KVM — measured
 
 `scripts/bench-kvm-vs-kvmu.sh`. Same `vmlinux`, same initramfs, both ways: the
@@ -1454,8 +1489,9 @@ both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
 None of this is required for the Definition of Done, which boots from an
 initramfs with no drives.
 
-1. **virtio** — `irqfd`/`ioeventfd` are registered but not pumped. Needed for a
-   block device or network, i.e. for a microVM that does something useful.
+1. **virtio** — `irqfd`/`ioeventfd` are pumped now (above), but no guest has
+   been booted with an actual virtio device yet. That is the next thing to try:
+   a rootfs on `virtio-blk` rather than an initramfs.
 2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
 3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.

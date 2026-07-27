@@ -279,10 +279,15 @@ impl VmFd {
         addr: &IoEventAddress,
         datamatch: T,
     ) -> Result<()> {
-        let a = match addr {
-            IoEventAddress::Pio(p) | IoEventAddress::Mmio(p) => *p,
+        let (a, pio) = match addr {
+            IoEventAddress::Pio(p) => (*p, true),
+            IoEventAddress::Mmio(p) => (*p, false),
         };
-        self.vm.register_ioevent(fd.as_raw_fd(), a, datamatch.into()).map_err(to_errno)
+        // `kvm-ioctls` signals "no datamatch" with a zero-sized type rather than
+        // a sentinel value, because 0 is a perfectly good datamatch -- virtio
+        // uses the queue index, and queue 0 exists. Mirror that exactly.
+        let dm = if std::mem::size_of::<T>() == 0 { None } else { Some(datamatch.into()) };
+        self.vm.register_ioevent(fd.as_raw_fd(), a, dm, pio).map_err(to_errno)
     }
 
     pub fn create_vcpu(&self, id: u8) -> Result<VcpuFd> {
