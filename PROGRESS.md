@@ -1770,6 +1770,55 @@ time. That is a real cost but a well-understood one, and it is the guest's
 console configuration as much as kvmu's overhead -- the command line asks for
 both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
 
+### Dead end: mapping a command-line virtio GSI through ACPI
+
+The `acpi=off` requirement was attacked directly and **not solved**. Recorded so
+the same road is not walked twice.
+
+**The failure.** Firecracker declares virtio devices on the kernel command line
+(`virtio_mmio.device=4K@0xc0001000:5`), which carries a bare GSI. Its MADT does
+not set `ACPI_MADT_PCAT_COMPAT`, so a guest that parses ACPI concludes there is
+no 8259, `nr_legacy_irqs()` is 0, and **no legacy IRQ descriptors are
+preallocated** (`preallocated irqs: 0`). `request_irq()` then fails `-EINVAL`
+inside `virtio_find_vqs()`, which logs nothing of its own -- the only symptom is
+`probe of virtio0 failed with error -22`.
+
+**What was tried.** Patch `vm_find_vqs()` to map the GSI through the interrupt
+controller the way an ACPI-described device would:
+
+```c
+	if (!acpi_disabled) {
+		int mapped = acpi_register_gsi(&vdev->dev, irq,
+					       ACPI_EDGE_SENSITIVE, ACPI_ACTIVE_HIGH);
+		if (mapped >= 0) irq = mapped;
+		else dev_warn(...);
+	}
+```
+
+At **probe** time deliberately, not when the parameter is parsed: builtin module
+parameters go through `parse_args()` in `start_kernel()`, long before
+`apic_intr_mode_init()` creates the I/O APIC's irqdomain.
+
+**Result: no change.** Verified the patch was actually in the built image
+(`strings vmlinux | grep "could not map GSI"` -> 1) and that `CONFIG_ACPI=y`, and
+the warning never fired -- so `acpi_register_gsi()` *succeeded* and the probe
+still failed `-22`. The mapping is therefore not what is missing, and the real
+cause is somewhere further in. Reverted rather than leave code that does not work
+and cannot be explained.
+
+Two smaller things learned in the process:
+
+* `virtio_mmio.c` already includes `<linux/acpi.h>`, and removing it breaks the
+  build in a confusing way -- `of_property_read_bool` and `ACPI_PTR` both come in
+  through it.
+* `acpi_register_gsi()` is idempotent and returns an existing mapping, so an
+  `irq_to_desc()` pre-check is unnecessary -- and `<linux/irqdesc.h>` cannot be
+  included there anyway without `<linux/irq.h>` first.
+
+**`acpi=off` therefore remains a requirement**, and it is a perfectly ordinary
+Firecracker command line: the guest boots, mounts its rootfs, runs userspace and
+halts cleanly with it. This is a wart, not a blocker.
+
 ### Where the remaining ~2x actually sits
 
 After the CR3 and port-0x80 fixes, one virtio-blk rootfs boot costs:
@@ -1815,9 +1864,11 @@ initramfs with no drives.
    Create one with `sudo ip tuntap add dev kvmu0 mode tap user $USER` to test.
    The `irqfd`/`ioeventfd` paths it would exercise are the same ones virtio-blk
    already proves.
-2. **`acpi=off`** is still required for command-line virtio devices. Making the
-   ACPI path work means either Firecracker describing the device in the DSDT, or
-   the guest allocating an IRQ descriptor for a command-line virtio device.
+2. **`acpi=off`** is still required for command-line virtio devices. Mapping the
+   GSI via `acpi_register_gsi()` at probe time was tried and does **not** fix it
+   (see the dead end above) -- the mapping succeeds and the probe still fails, so
+   the cause is elsewhere. The other route is Firecracker describing the device
+   in the DSDT rather than on the command line.
 3. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
 4. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.
