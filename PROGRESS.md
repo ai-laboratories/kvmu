@@ -887,7 +887,7 @@ Two things worth keeping from this: the `#GP` path is *correct* (the frame showe
 exits that looked like a poll loop were simply the boot log going out one byte at
 a time. Neither was a bug.
 
-### The guest FS base is applied now
+### The guest FS base — built, and why it is gated
 
 The hard half already existed: `kvmu_signal_trampoline` restores the host FS base
 from the alternate stack in RIP-relative asm *before any Rust runs*, which is
@@ -1322,8 +1322,9 @@ any privileged guest process could otherwise do the same thing.
 
 ## 6. WHERE WE ARE RIGHT NOW
 
-**Unmodified Firecracker runs on kvmu and boots the guest into kernel C code.**
-The remaining work is guest bring-up debugging, not architecture.
+**Unmodified Firecracker runs on kvmu, the guest kernel boots to completion, and
+`/init` executes in guest userspace.** What is left is one re-entrancy problem,
+not architecture.
 
 ```
 bare metal (no nested virt exposed to the guest)
@@ -1334,44 +1335,68 @@ bare metal (no nested virt exposed to the guest)
                                   in guest userspace            ***** WE ARE HERE
 ```
 
+A default run today: the kernel prints ~210 log lines and reaches
+`Run /init as init process`; `/init` then takes **85 user-mode faults** and **24
+ring 3 -> ring 0 transitions** before stopping at musl's TLS self-check. Clean
+exit, no crash.
+
+### The engine
+
 | piece | state |
 |---|---|
-| low-half guest kernel | **boots to PID 1** on real KVM |
 | direct execution + trap-and-emulate | **working** |
-| shadow MMU | **working**, drives a real kernel's demand paging |
-| MMIO exits | **working** |
-| exception reflection + `iret` | **working** — a real Linux #PF handler ran under it |
-| interrupt injection, LAPIC/PIT/PIC/IOAPIC | **working**, all in-kernel |
-| KVM object model + `[patch]` facade | **working** — FC starts a microVM |
-| CPUID (one synthetic table, `set_cpuid2` applied) | **working** — 51 queries/boot, `GenuineIntel` |
-| **guest serial console** | **working** — early printk flows, via the completion protocol |
-| guest reaches `setup_arch` → `mm_init` → `sched_init` | **working** |
-| guest-observable IF (paravirt IF word) | **working** — the WARN is gone |
-| guest reaches `rcu_init`, `console_init`, `setup_local_APIC` | **working** |
-| guest clock: `kvmu-tick` thread + run-loop advance | **working** — TSC calibrated from the PIT |
-| CPUID subleaf enumeration | **working** — indexed leaves terminate |
-| `int3` reflected as #BP; `stac`/`clac` + SMAP AC override | **working** |
-| shadow invalidation (`invlpg`, CR0/CR3/CR4) | **working** — was silently a no-op |
-| ACPI/MADT, symmetric I/O mode, I/O APIC timer routing | **working** |
-| TSC frequency via CPUID 0x15/0x16, measured from the host | **working** |
-| oops output (`Code:` bytes) | **working** — low-half `maccess.c` fix |
-| idle vCPU parks and reports `EAGAIN`, not an exit | **working** |
-| **guest kernel boots to completion** | **working** — reaches `Run /init as init process` |
-| `RFLAGS.AC` virtual, and spliced into exception frames | **working** — was the cause of every recent `SIGBUS` |
-| CPL = guest's published ring **and** the live GS half | **working** |
+| shadow MMU, incl. `invlpg` / CR0-CR3-CR4 invalidation | **working** |
+| MMIO exits, port I/O, KVM completion protocol | **working** |
+| exception reflection, `iret`, ring 3 -> ring 0 stack switch via TSS | **working** |
+| interrupt injection; LAPIC / PIT / PIC / I/O APIC | **working**, all in-kernel |
+| guest clock (`kvmu-tick` + run-loop advance) | **working** — guest calibrates its TSC |
+| CPUID: one synthetic table, subleaf enumeration, TSC leaves 0x15/0x16 | **working** |
+| KVM object model + `[patch]` facade; idle vCPU reports `EAGAIN` | **working** |
+
+### The guest
+
+| piece | state |
+|---|---|
+| low-half guest kernel | **boots to PID 1** on real KVM (the reference) |
+| **guest kernel boots to completion under kvmu** | **working** — reaches `Run /init` |
+| paravirt IF, paravirt CPL (+ live GS half for the exact instant) | **working** |
+| `RFLAGS.AC` virtual, spliced into exception frames | **working** |
 | SUD armed for guest ring 3; trampoline disarms it first | **working** |
-| `kernel_execve()` loads and starts `/init` | **working** |
-| **guest userspace executes** | **working** — 5 `user:true` faults, 1 ring 3 -> 0 delivery |
-| `TSS.RSP0` and the ring 3 -> ring 0 stack switch | **working** — 89 deliveries in one run |
-| user CS/SS on an exception frame (from STAR) | **working** — was silently breaking the guest's `swapgs` |
-| **guest userspace demand-paging and syscalls** | **working** — 389 user faults, syscalls reflected |
-| `hlt` at CPL 3 raises #GP | **working** |
-| guest FS base (`KVMU_GUEST_FS=1`) | **built, not re-entrant** — off by default |
-| **musl's TLS self-check** | **blocked** — needs the FS switch, see below |
-| guest FS base | trampoline restores the *host* base; guest base still not applied |
-| `irqfd`/`ioeventfd` pumping | registration only, no poller |
-| guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
+| `syscall` / `sysret` reflection; user CS/SS from STAR | **working** |
+| `stac`/`clac`, `int3` -> #BP, `hlt` at CPL 3 -> #GP, `ltr` | **working** |
+| **`/init` runs: demand-pages, faults, takes ring transitions** | **working** |
+| **guest FS base** (`KVMU_GUEST_FS=1`) | **built, not re-entrant** — the blocker |
+| `irqfd`/`ioeventfd` pumping | registration only — **not** on the DoD path |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
+
+### What this session established, in one place
+
+Most of the hard-won knowledge is about *what cannot be intercepted*, and the
+answer has been the same shape three times: **some CPU state is invisible to a
+ring-3 monitor, and the guest has to hand it over.**
+
+* `pushfq`/`popfq` are not privileged -> **IF** must be paravirtualised.
+* `iretq` to an RPL-3 CS does not fault when the host CPL is already 3 -> **CPL**
+  must be paravirtualised. (`swapgs` supplies the *instant*; the guest's word
+  supplies the *intent*. Neither alone is enough.)
+* UMIP makes the **host kernel** emulate `sgdt`/`sidt`/`sldt`/`str`/`smsw` and
+  return *host* values before any signal reaches us. No decoder arm can help;
+  they have to be removed from the guest.
+
+Three bugs were self-inflicted and cost the most:
+
+* **`RFLAGS.AC` set for real** enabled x86 alignment checking for kvmu's own
+  signal handler, not just the guest. Guest flags belong in `Sregs`, never in the
+  CPU.
+* **`std::env::var_os` on the fault path** allocated inside the signal handler.
+* **`Shadow::invlpg` and `flush_all` had no callers** — implemented, unit-tested,
+  documented as working, never invoked. A primitive with no callers is not a
+  feature.
+
+And two facts about the harness itself: an exit the VMM merely *does not handle*
+is as fatal as a wrong one (Firecracker aborts on any unmatched `VcpuExit`), and
+"handler never entered" always means signal **delivery** failed — usually a
+second `SIGSEGV` while servicing the first.
 
 ### Next step — make the FS switch re-entrant
 
