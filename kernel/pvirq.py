@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Paravirtualise the interrupt flag for a kvmu guest.
+
+kvmu runs the guest kernel natively in host ring 3. `cli` and `sti` are
+privileged there, so they fault and kvmu intercepts them -- but `pushf` and
+`popf` are *not* privileged and do not fault:
+
+  * `pushf` returns the **host's** EFLAGS, in which IF is always 1. So
+    `irqs_disabled()`, which is `pushf; pop`, can never see the IF the guest
+    just cleared. `start_kernel()` catches this immediately after `sched_init()`
+    and panics with "Interrupts were enabled *very* early, fixing it".
+  * `popf` silently discards IF, so `local_irq_restore()` never re-enables
+    anything and, after the first `local_irq_save()`, interrupts would stay off
+    for good.
+
+Neither can be trapped, so IF has to live in memory both sides can reach. This
+is the same shape as Xen's `vcpu_info->evtchn_upcall_mask`: a plain load or
+store on the fast path, and a trap only when kvmu is actually holding an
+interrupt it could not deliver.
+
+Everything is gated on a runtime flag that only kvmu sets (detected via CPUID
+leaf 0x40000010), so the resulting vmlinux still boots unmodified on real KVM
+and on bare metal, which is what keeps the known-good reference intact.
+
+Usage: kernel/pvirq.py /path/to/linux-source
+"""
+import sys
+
+src_dir = sys.argv[1] if len(sys.argv) > 1 else sys.exit("usage: pvirq.py <linux-source-dir>")
+applied = []
+
+
+def patch(path, edits):
+    full = f"{src_dir}/{path}"
+    text = open(full).read()
+    for tag, old, new in edits:
+        if new in text:
+            sys.exit(f"FAILED: {tag!r} already applied -- run once on a clean tree")
+        if old not in text:
+            sys.exit(f"FAILED: pattern not found for {tag!r} (kernel version drift?)")
+        text = text.replace(old, new, 1)
+        applied.append(f"{path}: {tag}")
+    open(full, "w").write(text)
+
+
+# --- 1. The accessors themselves ------------------------------------------
+#
+# Deliberately built from `volatile` accesses and bare `asm` barriers rather
+# than READ_ONCE/WRITE_ONCE/barrier(): asm/irqflags.h is included extremely
+# early and from headers that linux/compiler.h itself depends on, so pulling in
+# more machinery here risks an include cycle. `bool` comes from the
+# <linux/types.h> already included in this block, X86_EFLAGS_IF from the
+# <asm/processor-flags.h> at the top of the file.
+patch("arch/x86/include/asm/irqflags.h", [
+    ("kvmu paravirt IF accessors",
+     """#ifndef __ASSEMBLY__
+#include <linux/types.h>
+
+static __always_inline unsigned long arch_local_save_flags(void)
+{
+	return native_save_fl();
+}
+
+static __always_inline void arch_local_irq_disable(void)
+{
+	native_irq_disable();
+}
+
+static __always_inline void arch_local_irq_enable(void)
+{
+	native_irq_enable();
+}
+""",
+     """#ifndef __ASSEMBLY__
+#include <linux/types.h>
+
+/*
+ * kvmu paravirt interrupt flag.
+ *
+ * Under kvmu this kernel executes natively in host ring 3, where `pushf`
+ * reads the host's IF (always 1) and `popf` drops IF silently. Neither
+ * instruction faults, so neither can be intercepted, and the guest's real IF
+ * has to live in memory that kvmu can read and write too.
+ *
+ *   flag     1 = the guest is willing to take interrupts
+ *   pending  1 = kvmu is holding one it could not deliver
+ *
+ * `pending` is what keeps the fast path free of exits: re-enabling interrupts
+ * is a plain store, which gives kvmu no chance to hand over what it held off,
+ * so the guest checks this word and executes `sti` (which does fault, and which
+ * kvmu delivers on) only when something is actually waiting.
+ *
+ * kvmu_pv_irq_on is false on real KVM and on bare metal, where the native
+ * cli/sti/pushf path is the correct one -- the same vmlinux boots on both.
+ */
+struct kvmu_pv_irq {
+	unsigned long flag;
+	unsigned long pending;
+};
+extern struct kvmu_pv_irq kvmu_pv_irq;
+extern bool kvmu_pv_irq_on;
+
+#define kvmu_pv_irq_word(m)	(*(volatile unsigned long *)&kvmu_pv_irq.m)
+#define kvmu_pv_irq_barrier()	asm volatile("" : : : "memory")
+
+static __always_inline unsigned long arch_local_save_flags(void)
+{
+	unsigned long flags = native_save_fl();
+
+	if (kvmu_pv_irq_on) {
+		if (kvmu_pv_irq_word(flag))
+			flags |= X86_EFLAGS_IF;
+		else
+			flags &= ~X86_EFLAGS_IF;
+	}
+	return flags;
+}
+
+static __always_inline void arch_local_irq_disable(void)
+{
+	if (kvmu_pv_irq_on) {
+		kvmu_pv_irq_word(flag) = 0;
+		kvmu_pv_irq_barrier();
+	} else {
+		native_irq_disable();
+	}
+}
+
+static __always_inline void arch_local_irq_enable(void)
+{
+	if (kvmu_pv_irq_on) {
+		kvmu_pv_irq_word(flag) = 1;
+		kvmu_pv_irq_barrier();
+		/* Collect anything kvmu held off while we were masked. */
+		if (kvmu_pv_irq_word(pending))
+			native_irq_enable();
+	} else {
+		native_irq_enable();
+	}
+}
+"""),
+])
+
+# --- 2. The word itself, plus detection and handover -----------------------
+#
+# .data, not .bss: clear_bss() runs inside x86_64_start_kernel() and the
+# variables must survive it no matter where the init call ends up.
+patch("arch/x86/kernel/head64.c", [
+    ("kvmu_pv_irq storage + probe",
+     """asmlinkage __visible void __init x86_64_start_kernel(char * real_mode_data)
+{""",
+     """/*
+ * The guest-visible interrupt flag kvmu and this kernel share. See
+ * <asm/irqflags.h>. Placed in .data so clear_bss() cannot reach it.
+ */
+struct kvmu_pv_irq kvmu_pv_irq __section(".data") = { 0, 0 };
+bool kvmu_pv_irq_on __section(".data") = false;
+
+/*
+ * CPUID leaf 0x40000010 reads back "KVMU" in EBX/ECX/EDX under kvmu, and zero
+ * under any other hypervisor or on bare metal, so this is safe to probe
+ * unconditionally. EAX bit 0 advertises the paravirt IF word; MSR 0x4b564d20
+ * is where its physical address goes.
+ */
+static void __init kvmu_pv_irq_init(void)
+{
+	unsigned int eax = 0x40000010, ebx = 0, ecx = 0, edx = 0;
+	unsigned long pa;
+
+	native_cpuid(&eax, &ebx, &ecx, &edx);
+	if (ebx != 0x554d564b || ecx != 0x554d564b || edx != 0x554d564b)
+		return;
+	if (!(eax & 1))
+		return;
+
+	/* Interrupts are off this early; say so before kvmu starts reading. */
+	kvmu_pv_irq.flag = 0;
+	kvmu_pv_irq.pending = 0;
+	pa = __pa_symbol(&kvmu_pv_irq);
+	asm volatile("wrmsr"
+		     : : "c"(0x4b564d20U), "a"((unsigned int)pa),
+			 "d"((unsigned int)(pa >> 32)));
+
+	/* Only now may the accessors use the word: kvmu knows where it is. */
+	kvmu_pv_irq_on = true;
+}
+
+asmlinkage __visible void __init x86_64_start_kernel(char * real_mode_data)
+{"""),
+    ("kvmu_pv_irq_init call site",
+     """	clear_bss();
+""",
+     """	clear_bss();
+
+	/*
+	 * Before anything can call local_irq_disable() and expect
+	 * irqs_disabled() to agree with it.
+	 */
+	kvmu_pv_irq_init();
+"""),
+])
+
+for a in applied:
+    print(f"    patched: {a}")

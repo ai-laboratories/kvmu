@@ -331,6 +331,7 @@ impl VmFd {
             immediate_exit: Arc::new(AtomicBool::new(false)),
             halted: false,
             completion_pending: false,
+            tick_stop: None,
         };
         fd.sync_memory()?;
         Ok(fd)
@@ -410,6 +411,8 @@ pub struct VcpuFd {
     /// completion protocol: the VMM answers by filling the buffer, not by
     /// calling anything.
     completion_pending: bool,
+    /// Stop flag for the tick thread, cleared when this vCPU is dropped.
+    tick_stop: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for VcpuFd {
@@ -469,6 +472,47 @@ impl VcpuFd {
         Ok(())
     }
 
+    /// Start the thread that gives this vCPU a heartbeat.
+    ///
+    /// Real KVM advances a guest's timers in the kernel, so a VMM never has to
+    /// arrange for one -- Firecracker accordingly has no timer thread to lend
+    /// us. Without a heartbeat a guest that spins on `jiffies` (which is
+    /// precisely what `calibrate_delay()` does, and it takes no exits at all
+    /// while doing so) would never see the tick that ends the spin.
+    ///
+    /// The thread does not touch device state itself: it only delivers
+    /// `KICK_SIGNAL` to the vCPU thread, and the vCPU services its own clock
+    /// from the trap handler. That keeps every device mutation on the thread
+    /// that owns it. A kick landing while the vCPU is in host code is ignored
+    /// by the dispatcher, so this is safe at any moment.
+    fn start_tick_thread(&mut self) {
+        if self.tick_stop.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.tick_stop = Some(stop.clone());
+
+        let pid = std::process::id() as i64;
+        // SAFETY: gettid has no failure mode and no arguments.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let _ = std::thread::Builder::new().name("kvmu-tick".into()).spawn(move || {
+            // 1kHz: finer than any HZ a guest is likely to pick, and the tick
+            // itself is derived from real time rather than from this period, so
+            // being early or late only costs latency, never accuracy.
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                // SAFETY: signalling a thread in our own process. ESRCH once
+                // the vCPU thread is gone is harmless and ends the loop below.
+                let r = unsafe {
+                    libc::syscall(libc::SYS_tgkill, pid, tid, crate::vcpu::KICK_SIGNAL as i64)
+                };
+                if r != 0 {
+                    break;
+                }
+            }
+        });
+    }
+
     /// `KVM_RUN`.
     ///
     /// `Hlt` is handled the way real KVM does -- the vCPU parks rather than
@@ -477,6 +521,7 @@ impl VcpuFd {
     /// caller's timer thread is what un-parks it.
     pub fn run(&mut self) -> Result<VcpuExit<'_>, KvmError> {
         self.sync_memory()?;
+        self.start_tick_thread();
 
         // Apply the answer to a preceding `IoIn` / `MmioRead`. Without this the
         // guest re-reads whatever it had before -- and a kernel polling the
@@ -491,9 +536,14 @@ impl VcpuFd {
                 return Ok(VcpuExit::Unknown);
             }
 
+            // Move the clock on every pass, not just on the kick: while the
+            // guest is parked on `hlt` it is not executing, so no signal can
+            // land, and the tick that is supposed to wake it would never fire.
+            self.vcpu.advance_clock(crate::vcpu::now_ns());
+
             if self.halted {
                 // Parked. Only a deliverable interrupt resumes the guest.
-                if !self.vcpu.sregs.interrupts_enabled || self.irq.highest().is_none() {
+                if !self.vcpu.irq_enabled() || self.irq.highest().is_none() {
                     return Ok(VcpuExit::Unknown);
                 }
                 self.halted = false;
@@ -505,7 +555,7 @@ impl VcpuFd {
                     // Park and let the caller poll again rather than surfacing
                     // an exit Firecracker would treat as an error.
                     self.halted = true;
-                    if !self.vcpu.sregs.interrupts_enabled || self.irq.highest().is_none() {
+                    if !self.vcpu.irq_enabled() || self.irq.highest().is_none() {
                         return Ok(VcpuExit::Unknown);
                     }
                     continue;
@@ -774,5 +824,13 @@ mod tests {
         vm.register_ioevent(9, 0xd000_0000, 0).unwrap();
         assert_eq!(vm.irqfds(), vec![(7, 5)]);
         assert_eq!(vm.inner.lock().unwrap().ioeventfds.len(), 1);
+    }
+}
+
+impl Drop for VcpuFd {
+    fn drop(&mut self) {
+        if let Some(stop) = self.tick_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 }

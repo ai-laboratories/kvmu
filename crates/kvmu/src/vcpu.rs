@@ -47,6 +47,16 @@ extern "C" {
 /// code it is harmless -- the interrupt is delivered at the next guest entry.
 pub const KICK_SIGNAL: c_int = libc::SIGUSR1;
 
+/// Host monotonic time in nanoseconds, the timebase every in-kernel device
+/// derives from. `clock_gettime` is async-signal-safe and resolves through the
+/// vDSO, so this is callable from the trap handler without a syscall.
+pub fn now_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writing a well-formed timespec we own.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 const ARCH_SET_GS: c_int = 0x1001;
 const ARCH_SET_CPUID: c_int = 0x1012;
 
@@ -56,6 +66,17 @@ const MSR_FS_BASE: u32 = 0xc000_0100;
 const MSR_GS_BASE: u32 = 0xc000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 const MSR_EFER: u32 = 0xc000_0080;
+
+/// CPUID leaf a guest probes to discover it is running on kvmu. Chosen well
+/// clear of the leaves Firecracker synthesises (0x40000000-0x40000001) so this
+/// is purely additive; on real KVM an unclaimed hypervisor leaf reads back as
+/// zero, which cannot be mistaken for the signature.
+const KVMU_CPUID_LEAF: u32 = 0x4000_0010;
+/// `KVMU` in each of EBX/ECX/EDX of [`KVMU_CPUID_LEAF`].
+const KVMU_SIGNATURE: u32 = u32::from_le_bytes(*b"KVMU");
+/// Where the guest publishes the guest-physical address of its paravirt IF
+/// word. Writing 0 disables the mechanism again.
+const MSR_KVMU_PV_IRQ: u32 = 0x4b56_4d20;
 extern "C" {
     fn arch_prctl(code: c_int, addr: libc::c_ulong) -> c_int;
 }
@@ -594,6 +615,21 @@ pub struct Vcpu {
     /// A decoded MMIO load awaiting its value from the VMM.
     pending_mmio_read: Option<crate::decode::MemAccess>,
     cpuid_faulting: bool,
+    /// Guest-physical address of the paravirt IF word the guest published via
+    /// [`MSR_KVMU_PV_IRQ`], if it has. Layout at that address:
+    ///
+    /// ```text
+    ///   +0  u64  flag     1 = the guest is willing to take interrupts
+    ///   +8  u64  pending  1 = kvmu is holding one it could not deliver
+    /// ```
+    ///
+    /// Why this exists: `pushfq` is *not* a privileged instruction, so a guest
+    /// running in ring 3 reads the host's real EFLAGS -- where IF is always 1 --
+    /// and can never observe `sregs.interrupts_enabled`. `popfq` likewise drops
+    /// IF silently. Neither faults, so neither can be intercepted. The only way
+    /// the guest can both read and write its own IF is through memory that both
+    /// sides agree on.
+    pv_irq_gpa: Option<u64>,
 }
 
 impl Vcpu {
@@ -626,6 +662,7 @@ impl Vcpu {
             pending_io_in: None,
             pending_mmio_read: None,
             cpuid_faulting: false,
+            pv_irq_gpa: None,
         });
         v.install_signal_handlers();
         v
@@ -710,8 +747,19 @@ impl Vcpu {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = kvmu_signal_trampoline as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            // SA_RESTART so an asynchronous kick landing on the vCPU thread
+            // while it is inside the VMM does not turn into a spurious EINTR
+            // in code that never expected a signal.
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
+            // The kick must not nest inside a trap handler. Emulating a
+            // privileged instruction mutates the register file in place, and a
+            // kick arriving mid-emulation would build an interrupt frame from
+            // half-updated state -- which showed up as the guest executing
+            // garbage and dying on SIGILL. Faults are deliberately *not*
+            // blocked: the delivery path writes the interrupt frame to the
+            // guest stack and legitimately takes a shadow-MMU fault doing so.
+            libc::sigaddset(&mut sa.sa_mask, KICK_SIGNAL);
             for sig in [
                 libc::SIGSEGV,
                 libc::SIGBUS,
@@ -1121,21 +1169,71 @@ impl Vcpu {
         self.lapic.as_mut()?.tick(now_ns)
     }
 
+    /// The guest's interrupt flag, from whichever side owns it.
+    ///
+    /// Once the guest has published a paravirt IF word, that word *is* the IF:
+    /// the guest writes it directly from `arch_local_irq_disable()` and friends
+    /// without trapping, so kvmu's own copy would go stale immediately. Before
+    /// the handshake -- and for a guest that never does one -- `cli`/`sti`
+    /// interception keeps `sregs.interrupts_enabled` correct.
+    pub fn irq_enabled(&self) -> bool {
+        match self.pv_irq_gpa {
+            Some(gpa) => match self.mem.read_int(gpa, 8) {
+                Ok(v) => v != 0,
+                // An unmapped word means the guest published a bad address;
+                // fall back rather than wedging interrupts forever.
+                Err(_) => self.sregs.interrupts_enabled,
+            },
+            None => self.sregs.interrupts_enabled,
+        }
+    }
+
+    /// Set the guest's interrupt flag on both sides.
+    pub fn set_irq_enabled(&mut self, on: bool) {
+        self.sregs.interrupts_enabled = on;
+        if let Some(gpa) = self.pv_irq_gpa {
+            let _ = self.mem.write_int(gpa, 8, on as u64);
+        }
+    }
+
+    /// Publish whether kvmu is holding an interrupt it could not deliver.
+    ///
+    /// Re-enabling interrupts is now a plain store in the guest, which does not
+    /// trap -- so without this kvmu would never get a chance to deliver what it
+    /// held off. The guest checks this word after enabling and executes `sti`
+    /// (which does trap) only when something is actually waiting, keeping the
+    /// common path free of exits.
+    fn set_irq_pending(&mut self, pending: bool) {
+        if let Some(gpa) = self.pv_irq_gpa {
+            let _ = self.mem.write_int(gpa + 8, 8, pending as u64);
+        }
+    }
+
     /// Deliver a pending interrupt if the guest is willing to take one.
     ///
     /// Returns true when guest state changed, i.e. RIP now points at the guest's
     /// handler and the caller must write the registers back.
     fn try_deliver_interrupt(&mut self) -> bool {
-        if !self.sregs.interrupts_enabled {
+        if !self.irq_enabled() {
+            // Nothing can go in now, so leave a note for the guest's next
+            // irq-enable to trip over.
+            let waiting = self.irq.highest().is_some();
+            self.set_irq_pending(waiting);
             return false;
         }
-        let Some(v) = self.irq.highest() else { return false };
+        let Some(v) = self.irq.highest() else {
+            self.set_irq_pending(false);
+            return false;
+        };
         // An interrupt uses the same frame as an exception, minus the error
         // code; the vector comes from the irqchip rather than from a fault.
         if self.deliver_vector(v, None).is_ok() {
             self.irq.clear(v);
             self.injected_interrupts += 1;
             self.last_vector = Some(v);
+            // Anything still queued has to wait for the handler to finish.
+            let waiting = self.irq.highest().is_some();
+            self.set_irq_pending(waiting);
             return true;
         }
         false
@@ -1167,10 +1265,10 @@ impl Vcpu {
         let offset =
             (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | ((hi & 0xffff_ffff) << 32);
 
-        // The guest's virtual IF lives in sregs, not in the real RFLAGS (which
-        // belongs to the host), so splice it in for the value the handler sees.
-        let pushed_rflags = (self.regs.rflags & !RFLAGS_IF)
-            | if self.sregs.interrupts_enabled { RFLAGS_IF } else { 0 };
+        // The guest's virtual IF is never in the real RFLAGS (which belongs to
+        // the host), so splice it in for the value the handler sees.
+        let pushed_rflags =
+            (self.regs.rflags & !RFLAGS_IF) | if self.irq_enabled() { RFLAGS_IF } else { 0 };
 
         // Hardware aligns RSP to 16 bytes before pushing an interrupt frame.
         let old_rsp = self.regs.rsp;
@@ -1195,7 +1293,7 @@ impl Vcpu {
         // masks interrupts, a trap gate (0xF) does not.
         self.regs.rflags &= !(RFLAGS_TF | RFLAGS_RF | RFLAGS_NT);
         if type_attr & 0xf == 0xE {
-            self.sregs.interrupts_enabled = false;
+            self.set_irq_enabled(false);
         }
         Ok(())
     }
@@ -1237,7 +1335,7 @@ impl Vcpu {
         self.regs.rsp = new_rsp;
         self.sregs.cs = cs as u16;
         self.sregs.ss = ss as u16;
-        self.sregs.interrupts_enabled = rflags & RFLAGS_IF != 0;
+        self.set_irq_enabled(rflags & RFLAGS_IF != 0);
         // Only the flags ring 3 may actually set are restored into the real
         // RFLAGS the guest runs with; IF and IOPL are the host's.
         self.regs.rflags = (rflags & RFLAGS_GUEST_SETTABLE) | 0x2;
@@ -1382,6 +1480,13 @@ impl Vcpu {
             // If the guest has interrupts masked the vector simply stays
             // pending and the guest resumes untouched.
             self.regs.load_from(&*uc);
+            // The kick is also the *only* thing that moves the guest's clock
+            // while it is running: a guest spinning on `jiffies` -- which is
+            // exactly what calibrate_delay() does -- takes no exits at all, so
+            // without this the timer would never fire and it would spin for
+            // ever. Deriving the tick from real host time here keeps the PIT
+            // and LAPIC timer honest regardless of how often we are kicked.
+            self.advance_clock(now_ns());
             if self.try_deliver_interrupt() {
                 self.regs.store_to(&mut *uc);
             }
@@ -1546,6 +1651,18 @@ impl Vcpu {
                         self.sregs.efer = v;
                         self.msrs.insert(idx, v);
                     }
+                    // The guest hands over the physical address of its paravirt
+                    // IF word. Seed it from what kvmu currently believes, so the
+                    // two views start out identical whatever the guest left in
+                    // its .bss, then let the guest own it from here.
+                    MSR_KVMU_PV_IRQ => {
+                        self.pv_irq_gpa = if v == 0 { None } else { Some(v & !7) };
+                        let on = self.sregs.interrupts_enabled;
+                        self.set_irq_enabled(on);
+                        let waiting = !on && self.irq.highest().is_some();
+                        self.set_irq_pending(waiting);
+                        self.msrs.insert(idx, v);
+                    }
                     _ => {
                         self.msrs.insert(idx, v);
                     }
@@ -1554,7 +1671,23 @@ impl Vcpu {
             }
             Insn::Cpuid => {
                 let (f, i) = (self.regs.rax as u32, self.regs.rcx as u32);
-                let e = self.lookup_cpuid(f, i);
+                // kvmu's own leaf is answered by kvmu, never from the VMM's
+                // table -- the guest must be able to detect the platform it is
+                // actually executing on, not the one Firecracker described.
+                let e = if f == KVMU_CPUID_LEAF {
+                    CpuidEntry {
+                        function: f,
+                        index: i,
+                        // EAX: feature bits. Bit 0 = the paravirt IF word,
+                        // published through MSR_KVMU_PV_IRQ.
+                        eax: 1,
+                        ebx: KVMU_SIGNATURE,
+                        ecx: KVMU_SIGNATURE,
+                        edx: KVMU_SIGNATURE,
+                    }
+                } else {
+                    self.lookup_cpuid(f, i)
+                };
                 if std::env::var_os("KVMU_DEBUG").is_some() {
                     eprintln!(
                         "kvmu: CPUID {f:#x}/{i} -> eax={:#x} ebx={:#x} ecx={:#x} edx={:#x}",
@@ -1592,11 +1725,11 @@ impl Vcpu {
                 self.resume(uc, next);
             }
             Insn::Cli => {
-                self.sregs.interrupts_enabled = false;
+                self.set_irq_enabled(false);
                 self.resume(uc, next);
             }
             Insn::Sti => {
-                self.sregs.interrupts_enabled = true;
+                self.set_irq_enabled(true);
                 // Anything that arrived while interrupts were masked becomes
                 // deliverable now. RIP must advance past the `sti` first, so the
                 // handler returns to the instruction after it.
@@ -1909,8 +2042,29 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
     // The kick is asynchronous and may land while the vCPU thread is in host
     // code, where there is no guest to interrupt. Ignoring it is correct: the
     // interrupt is already pending and will be delivered at the next entry.
-    if sig == KICK_SIGNAL && vcpu.is_null() {
-        return;
+    if sig == KICK_SIGNAL {
+        // Ignore unless the trapped context really is guest code. `CURRENT` is
+        // set for the whole of `run()`, which includes the entry and exit
+        // trampolines and every host-side emulation step, and in those the
+        // ucontext holds *our* registers, not the guest's -- capturing them
+        // into the register file corrupts it (see the gotcha in §9; it showed
+        // up here as the guest dying on SIGILL a few lines into boot).
+        //
+        // Dropping the kick costs nothing: the vector is already pending on the
+        // IrqLine and gets delivered at the next entry, which is one of the
+        // four architectural delivery points.
+        if vcpu.is_null() {
+            return;
+        }
+        // SAFETY: CURRENT is non-null only while `run()` owns this vCPU.
+        let v = unsafe { &*vcpu };
+        // SAFETY: the kernel supplied a valid ucontext.
+        let rip = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64 };
+        let in_guest_code =
+            v.arena.contains(rip) || v.shadow.as_ref().is_some_and(|s| s.contains(rip));
+        if !in_guest_code {
+            return;
+        }
     }
 
     let in_guest = if vcpu.is_null() {

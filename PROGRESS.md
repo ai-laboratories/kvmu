@@ -359,19 +359,154 @@ Read that trace carefully, because it is the whole thesis working at once:
   working inside a real Linux kernel.
 * `INJECT vector=6` is a `WARN()` in the FPU xstate init, delivered as #UD.
 
-### Where the Firecracker boot stops now
-The guest halts in `early_fixup_exception` (`Exit::Hlt` at `0x42158adf`) after
-that #UD. Its early handler could not fix up the `WARN()` and took the panic
-path. Nothing prints, because the fault happens **before `parse_early_param()`**
-sets up `earlyprintk` — the same silent-failure signature this project started
-with, and `scripts/kvmboot.c` is the tool for it.
+### **BREAKTHROUGH — the guest console is alive and Linux runs to `sched_init`**
 
-Prime suspect: the synthetic CPUID's xstate story is not self-consistent.
-`paranoid_xstate_size_valid` should not run at all now that leaf 1 ECX omits
-XSAVE/OSXSAVE, so either something still advertises it or that WARN comes from
-elsewhere. **Note that `set_cpuid2` is a no-op in the facade** — the guest sees
-kvmu's `default_cpuid()`, *not* the table Firecracker normalises and sets, so the
-two can disagree without anyone noticing. Reconciling them is the next task.
+Two fixes, in order, took the boot from "silent #UD in FPU init" to a fully
+narrated early boot:
+
+**1. CPUID made self-consistent.** `set_cpuid2` is no longer a no-op; the guest
+now answers from one synthetic table. **51 CPUID queries** are served in a boot
+and the guest reads `GenuineIntel`. The FPU-xstate `WARN()` that used to kill the
+boot is gone.
+
+**2. The KVM *completion protocol* — the fix that opened the console.** This is
+the one worth remembering. On `KVM_EXIT_IO` with direction *in* (and on
+`KVM_EXIT_MMIO` read), KVM does not expect the VMM to *call* anything: the VMM
+answers by **writing the value into the shared `kvm_run` data buffer**, and KVM
+applies that buffer back into the guest's register/destination on the next
+`KVM_RUN`. The facade produced the exit and handed out `&mut self.io_data`, but
+**never applied what the VMM wrote back into the guest** — so every `in`
+re-delivered the guest's stale value.
+
+The visible symptom was an exit storm on **port 0x3FD, the UART Line Status
+Register**: the kernel polls LSR for "transmitter holding register empty" before
+each character, Firecracker kept answering "ready", the guest never saw the
+answer, and it spun forever printing nothing. *The console was not broken — the
+guest was never told it could write.*
+
+The fix is a `completion_pending` flag in `crates/kvmu/src/kvm.rs`: an `IoIn` /
+`MmioRead` exit arms it, and the next `run()` applies the VMM's answer to the
+guest before resuming. `IoOut` / `MmioWrite` do not arm it — nothing comes back.
+
+With that, the guest prints its banner, e820 map, zone init, `Memory: 240364K
+available`, `SLUB`, `Dynamic Preempt: none` — i.e. it clears `setup_arch`,
+`trap_init`, `mm_init` and `sched_init` under direct execution.
+
+### **Paravirt IF — done, and it worked**
+
+Implemented as planned below and confirmed: the `Interrupts were enabled *very*
+early` WARN is **gone** and the guest runs on through `rcu_init`, `NR_IRQS`,
+`srcu_init`, `console_init` ("Console: colour dummy device 80x25", "printk:
+console [ttyS0] enabled" — the *real* 8250 driver now, not just earlyprintk),
+APIC mode selection and all of `setup_local_APIC()`.
+
+* Guest side: `kernel/pvirq.py` (run after `lowhalf.sh`) rewrites the
+  `arch_local_irq_*` accessors in `arch/x86/include/asm/irqflags.h` to read and
+  write a shared word instead of `pushfq`/`popfq`, and adds `kvmu_pv_irq`
+  (`.data`, so `clear_bss()` cannot reach it) plus the probe in
+  `x86_64_start_kernel()`.
+* kvmu side: `Vcpu::pv_irq_gpa` with `irq_enabled()` / `set_irq_enabled()` /
+  `set_irq_pending()`; every former `sregs.interrupts_enabled` use now goes
+  through them, so `cli`/`sti`, exception gates and `iret` all agree with what
+  the guest can see.
+* Handshake: CPUID leaf `0x40000010` reads back `KVMU` in EBX/ECX/EDX (answered
+  by kvmu itself, never from the VMM's table, and purely additive to the leaves
+  Firecracker synthesises); the guest then publishes the physical address of its
+  word through MSR `0x4b564d20`.
+
+**The known-good reference survived**, which was the point of gating on a runtime
+flag rather than a config symbol: `kvmu_pv_irq_on` is false on real KVM and bare
+metal, so one vmlinux boots on both. Verified by A/B — the *old* kernel under the
+*new* kvmu still reproduces the old WARN and panic exactly, so none of the kvmu
+changes altered existing behaviour. 128 tests still pass.
+
+### Where the Firecracker boot stops now — nothing drives the clock
+
+The guest completes `setup_local_APIC()` and then goes **completely silent**: no
+exits, no faults, no MMIO. A pure in-guest spin that touches nothing trappable.
+
+Measured over a 20s traced run (`KVMU_DEBUG=1`):
+
+| evidence | value |
+|---|---|
+| IO exits | 9928 in / 9860 out on ports `0x3F8`/`0x3FD` — the console, working |
+| LAPIC MMIO faults | 108, one pass of `setup_local_APIC()`, then nothing |
+| **injected vectors** | **3, all `vector=14` (#PF), all early** |
+| **PIT (`0x40-0x43`) / PIC (`0x20-0x21`) traffic** | **none** |
+
+Zero timer interrupts have ever been delivered. `jiffies` therefore never
+advances, and the guest is sitting in the first thing after `late_time_init()`
+that waits on it:
+
+```c
+	/* calibrate_delay_converge(): wait for "start of" clock tick */
+	ticks = jiffies;
+	while (ticks == jiffies)
+		;		/* spins natively forever -- invisible to kvmu */
+```
+
+This is not a new discovery so much as the arrival of the gap already listed in
+the roadmap. Every piece exists and is unit-tested — `Vcpu::advance_clock()`
+turns host time into a PIT tick, through the PIC, into a vector; `IrqLine` is
+lock-free and safe to raise from another thread; `KICK_SIGNAL` (`SIGUSR1`) pulls
+the vCPU out of running guest code and is covered by a test that would hang
+rather than pass by accident. What is missing is that **nothing calls
+`advance_clock()`**: outside the test suite it has no callers at all.
+
+### The earlier diagnosis, for the record — virtual IF is not observable
+
+Immediately after `sched_init()`, `start_kernel()` checks its own interrupt flag:
+
+```
+[    0.000000] Dynamic Preempt: none
+[    0.000000] ------------[ cut here ]------------
+[    0.000000] Interrupts were enabled *very* early, fixing it
+[    0.000000] invalid opcode: 0000 [#1] PREEMPT SMP
+[    0.000000] RIP: 0010:start_kernel+0x245/0x45d
+[    0.000000] RSP: 0000:0000000042003ee8 EFLAGS: 00010202
+[    0.000000] Kernel panic - not syncing: Attempted to kill the idle task!
+```
+
+`EFLAGS: 00010202` — **IF is set**, and the WARN is right.
+
+**Root cause, and it is architectural, not a typo.** kvmu keeps the guest's IF as
+a *virtual* bit (`sregs.interrupts_enabled`), maintained by `cli`/`sti`, which
+`#GP` in ring 3 and are therefore interceptable. But the guest does not read IF
+with `cli`/`sti` — `irqs_disabled()` compiles to `native_save_fl()`, i.e.
+**`pushfq; pop`**. `pushfq` is *not privileged*: it executes natively in ring 3
+and returns the **host's real EFLAGS**, where IF is always 1 because we run with
+host interrupts enabled. The virtual bit is invisible to the guest.
+
+Verified in the guest's own tree, not assumed:
+`linux-6.1/arch/x86/include/asm/irqflags.h` defines `native_save_fl()` as
+`asm volatile("pushf ; pop %0")`, and its paravirt replacement is gated on
+`#ifdef CONFIG_PARAVIRT_XXL` (lines 62–120). The guest config has
+`CONFIG_PARAVIRT=y` but **not** `PARAVIRT_XXL` — hence the "Booting
+paravirtualized kernel on bare hardware" banner while the irqflags path is still
+the raw native one. Turning `PARAVIRT_XXL` on would not help by itself either:
+with no hypervisor registered, `pv_ops.irq.*` just point at the same native
+`pushfq`.
+
+`decode.rs:205` already admits the other half of this: `0x9d => popfq: only traps
+via other means`. So both directions are broken by the same fact:
+
+| guest code | what it means | what actually happens |
+|---|---|---|
+| `cli` / `sti` | set IF | `#GP` → intercepted → virtual IF tracked ✓ |
+| `pushfq` (`irqs_disabled`, `local_irq_save`) | read IF | runs natively → **always reads IF=1** ✗ |
+| `popfq` (`local_irq_restore`) | restore IF | runs natively → **silently ignores IF** ✗ |
+
+The second failure is worse than the WARN: after one `local_irq_save`/`restore`
+pair the virtual IF is stuck **off** until the next `sti`, so timer interrupts
+would stop being delivered. This must be fixed before any tick-driven boot.
+
+Secondary symptom, not yet chased: the WARN's `ud2` was **not recognised as a
+WARN** — `report_bug()` missed it and the kernel oopsed with `invalid opcode`
+plus `Code: Unable to access opcode bytes at 0x4214308f` and
+`CR2: 0000100002400000`. That means a kernel-text / `__bug_table` read through
+the shadow MMU faulted where it should not, and that CR2 (a direct-map address)
+looks stale relative to the reported faulting address. Worth a look once IF is
+fixed, since the WARN then stops firing and may hide it.
 
 ### What the boot attempt found — six real bugs
 None of these were visible from unit tests; each needed a real kernel.
@@ -542,6 +677,7 @@ tracing off. A trace that just stops is not necessarily a hang.
 | **Kernel module to map high-half addresses** | The kernel half is where the *host* kernel lives. Nothing can map guest kernel VAs there. | reasoning, not testable |
 | **glibc `setcontext` to enter the guest** | Restores only C-ABI registers and deliberately **zeroes RAX** to return 0; also skips RFLAGS/R10/R11. Silently discarded the value the VMM supplied to complete an `in`. Guest entry now restores the full register file in asm. | debugged from a wrong result |
 | **`sysenter` as a #UD probe** | On Intel it stays **legal in long mode** whenever `IA32_SYSENTER_CS` is non-zero (Linux sets it for compat), so it branches into the kernel instead of faulting. Use `ud2`. | crashed the test process |
+| **Intercepting `pushfq`/`popfq` to virtualise IF** | Neither is privileged, so neither faults in ring 3. `pushfq` returns the *host's* real EFLAGS (IF always 1) and `popfq` silently drops IF. IOPL=3 would need `CAP_SYS_RAWIO`; making the stack non-writable would trap every push. IF has to be paravirtualised into guest memory instead (§6). | `start_kernel` WARN "Interrupts were enabled *very* early", `EFLAGS: 00010202` |
 | **Reading guest console output from a userspace write to `/dev/console`** | printk reaches the 8250 by polling LSR, but the tty layer uses **interrupt-driven TX**, which never drains in this microVM. `/init` ran correctly and silently for four boot attempts. Log from guest userspace via **`/dev/kmsg`**. | `sleep 3` in `/init` shifted the halt timestamp while producing zero output |
 
 ---
@@ -680,7 +816,8 @@ bare metal (no nested virt exposed to the guest)
 └── ordinary cloud VM          <- no /dev/kvm, unprivileged
     └── kvmu                   <- our userspace "KVM"
         └── Firecracker        <- unmodified, recompiled against the facade
-            └── microVM        <- reaches x86_64_start_kernel   ******** WE ARE HERE
+            └── microVM        <- Linux runs start_kernel past setup_local_APIC,
+                                  then waits for a timer tick   ***** WE ARE HERE
 ```
 
 | piece | state |
@@ -692,31 +829,54 @@ bare metal (no nested virt exposed to the guest)
 | exception reflection + `iret` | **working** — a real Linux #PF handler ran under it |
 | interrupt injection, LAPIC/PIT/PIC/IOAPIC | **working**, all in-kernel |
 | KVM object model + `[patch]` facade | **working** — FC starts a microVM |
-| **guest boot past FPU xstate init** | **blocked** — see below |
+| CPUID (one synthetic table, `set_cpuid2` applied) | **working** — 51 queries/boot, `GenuineIntel` |
+| **guest serial console** | **working** — early printk flows, via the completion protocol |
+| guest reaches `setup_arch` → `mm_init` → `sched_init` | **working** |
+| guest-observable IF (paravirt IF word) | **working** — the WARN is gone |
+| guest reaches `rcu_init`, `console_init`, `setup_local_APIC` | **working** |
+| **a clock driving `advance_clock()`** | **blocked** — no caller, so `jiffies` never moves |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step
-The guest halts in `early_fixup_exception` after a `WARN()` in FPU xstate init,
-with nothing on the console because the fault precedes `parse_early_param()`.
-In order:
+### Next step — make IF observable to the guest
 
-1. **Make the CPUID story self-consistent.** `set_cpuid2` is currently a **no-op**
-   in the facade, so the guest sees kvmu's `default_cpuid()` and *not* the table
-   Firecracker normalises — they can disagree silently. Either apply
-   Firecracker's table to the vCPU, or make `get_supported_cpuid` and
-   `default_cpuid` provably the same thing. Then work out why
-   `paranoid_xstate_size_valid` runs at all when leaf 1 ECX omits XSAVE.
-2. **Get early output.** `earlyprintk` is not up yet at the point of failure, so
-   the fastest instrument is `KVMU_DEBUG=1` (traces every serviced fault,
-   injected vector and exit) plus `scripts/kvmboot.c` single-stepping, which is
-   what cracked the original silent triple-fault.
-3. Expect more first-contact instructions, as in §3. The pattern is established:
-   each one is a small, well-understood addition to `decode.rs` plus an emulation
-   arm.
-4. Then `irqfd`/`ioeventfd` pumping and a timer thread calling `advance_clock()`,
-   which is what virtio and the guest's timebase will need.
+Debugging is now *easy*: *the guest talks*. Any further failure prints itself.
+
+The blocker is that `pushfq`/`popfq` cannot be trapped (above). Three ways out,
+and only one survives contact with the constraints:
+
+* **Give the guest real IOPL=3** so `cli`/`sti` act on the real IF — needs
+  `CAP_SYS_RAWIO`, which we do not have, and clearing the *real* IF in ring 3
+  would wedge the host anyway. **Dead.**
+* **Make `pushfq` fault** — it only writes the stack, so the only lever is
+  marking the guest kernel stack non-writable, which would trap *every* push.
+  **Dead.**
+* **Paravirtualise IF into guest memory.** The guest kernel already carries our
+  patches (`kernel/lowhalf.sh`), so this is in keeping, and it is what Xen PV
+  does with `vcpu_info->evtchn_upcall_mask`. **This is the plan.**
+
+Sketch:
+
+1. Add a guest global (`kvmu_irq_flag`, plus a `kvmu_irq_pending` byte) and
+   rewrite `arch/x86/include/asm/irqflags.h` so `arch_local_save_flags`,
+   `arch_local_irq_disable/enable/restore` and `irqs_disabled_flags` read and
+   write it instead of using `pushfq`/`popfq`. A plain memory access — **no trap,
+   native speed**, which is the guiding principle for this project.
+2. Early handshake so kvmu learns the address: one trapping instruction (magic
+   `out`) carrying the physical address of the flag. Until it fires, kvmu falls
+   back to today's `cli`/`sti` tracking.
+3. kvmu reads/writes that guest memory as the authoritative IF: injection gating,
+   masking on an interrupt gate, and restoring on `iret`.
+4. Because re-enabling is now a plain store, kvmu gets no chance to deliver a
+   held-off interrupt — so `arch_local_irq_enable/restore` must check
+   `kvmu_irq_pending` and trap only when something is actually waiting. Exactly
+   Xen's design, and it keeps the common path trap-free.
+5. `cli`/`sti` interception stays as the backstop for `entry_64.S` and other asm.
+
+After that: the stale-CR2 / unreadable-kernel-text symptom noted above, then
+`irqfd`/`ioeventfd` pumping and a timer thread calling `advance_clock()`, which
+is what virtio and the guest's timebase will need.
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
@@ -837,6 +997,13 @@ with none of the `kernel/` patches applied.
   emulate. Legacy PIO is only the 8250 UART at `0x3f8` and i8042 at `0x60`.
 * **Firecracker treats `Hlt` and `Shutdown` exits as errors** — real KVM parks a
   halted vCPU internally, so kvmu must too.
+* **KVM's read exits are completed through the shared buffer, not by a call.**
+  For `KVM_EXIT_IO` *in* and `KVM_EXIT_MMIO` read, the VMM answers by writing
+  into `kvm_run`'s data buffer and KVM applies it to the guest on the next
+  `KVM_RUN`. A facade that emits the exit but never writes the answer back looks
+  perfectly correct and hangs the guest: ours spun on the UART's line-status
+  register at port `0x3FD` forever, printing nothing, because it never learned
+  the transmitter was ready. Write exits have no completion — do not arm one.
 * Firecracker's JSON config requires a `drives` key even when empty.
 * The build container's `sh` is dash — **no `time` builtin** (silently ate a build).
 * Container-created files are root-owned on the host; run edits inside the container.
