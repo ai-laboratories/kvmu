@@ -304,7 +304,9 @@ impl VmFd {
         // Firecracker creates its vCPUs *before* it registers guest memory
         // (builder.rs: create_vcpus then register_memory_regions), so there may
         // be nothing to copy yet. `sync_memory` picks it up later.
-        let shadow = crate::mmu::Shadow::reserve(vm.layout.shadow_base, vm.layout.shadow_len)?;
+        let mut shadow =
+            crate::mmu::Shadow::reserve(vm.layout.shadow_base, vm.layout.shadow_len)?;
+        shadow.set_user_range(vm.layout.user_va_start, vm.layout.user_va_end);
         vcpu.attach_shadow(shadow);
 
         // Without this the guest sees the *host* CPU, because `cpuid` simply
@@ -377,6 +379,14 @@ pub struct VmLayout {
     pub arena_len: usize,
     pub shadow_base: u64,
     pub shadow_len: u64,
+    /// The guest's user address range, `[start, end)`.
+    ///
+    /// Everything outside it is kernel and is shared by every address space, so
+    /// a CR3 write need not drop it -- which is what the low-half layout makes
+    /// checkable: kernel text and modules sit *below* this band and the direct
+    /// map, vmalloc and vmemmap *above* it.
+    pub user_va_start: u64,
+    pub user_va_end: u64,
 }
 
 impl Default for VmLayout {
@@ -387,6 +397,10 @@ impl Default for VmLayout {
             arena_len: 1 << 20,
             shadow_base: 0x1000,
             shadow_len: 0x0000_4000_0000_0000 - 0x1000,
+            // CONFIG_DEFAULT_MMAP_MIN_ADDR and task_size_max() from
+            // kernel/lowhalf.sh: 512GB up to just under PAGE_OFFSET (16TB).
+            user_va_start: 0x0000_0080_0000_0000,
+            user_va_end: 0x0000_0fff_ffff_f000,
         }
     }
 }
@@ -661,7 +675,39 @@ unsafe fn adopt_region(addr: u64, size: u64) -> io::Result<RawFd> {
     if tmp == libc::MAP_FAILED {
         return Err(close_on_err(io::Error::last_os_error()));
     }
-    std::ptr::copy_nonoverlapping(addr as *const u8, tmp as *mut u8, size as usize);
+    // Copy only the pages the VMM has actually touched.
+    //
+    // A blind `copy_nonoverlapping` over the whole region materialises all of
+    // guest RAM at startup -- twice, because reading the anonymous source faults
+    // it in as well. That was 1GB of RSS against real KVM's 65MB. `mincore`
+    // reports which pages are resident, and a page the VMM has never written is
+    // zero, which the freshly `ftruncate`d memfd already is.
+    let pages = (size as usize).div_ceil(0x1000);
+    let mut resident = vec![0u8; pages];
+    if libc::mincore(addr as *mut libc::c_void, size as usize, resident.as_mut_ptr()) == 0 {
+        let mut i = 0usize;
+        while i < pages {
+            if resident[i] & 1 == 0 {
+                i += 1;
+                continue;
+            }
+            // Copy maximal runs rather than page at a time.
+            let start = i;
+            while i < pages && resident[i] & 1 != 0 {
+                i += 1;
+            }
+            let off = start * 0x1000;
+            let len = ((i - start) * 0x1000).min(size as usize - off);
+            std::ptr::copy_nonoverlapping(
+                (addr as *const u8).add(off),
+                (tmp as *mut u8).add(off),
+                len,
+            );
+        }
+    } else {
+        // mincore is advisory; if it fails, fall back to copying everything.
+        std::ptr::copy_nonoverlapping(addr as *const u8, tmp as *mut u8, size as usize);
+    }
     libc::munmap(tmp, size as usize);
 
     // Swap the VMM's mapping for ours, at the same address.

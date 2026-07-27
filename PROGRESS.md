@@ -1391,10 +1391,13 @@ takes the native path and never knows kvmu exists. Best of 3, host wall-clock to
 
 | | wall best | wall mean | host cpu | peak rss |
 |---|---|---|---|---|
-| stock Firecracker + `/dev/kvm` | 0.69 s | 0.82 s | 0.76 s | **65 MB** |
-| kvmu | 4.73 s | 5.39 s | 4.61 s | **1027 MB** |
+| stock Firecracker + `/dev/kvm` | 0.45 s | 0.66 s | 0.87 s | **62 MB** |
+| kvmu | 0.79 s | 0.89 s | 0.96 s | **66 MB** |
 
-**kvmu takes ~6.9x the wall time and ~16x the memory.**
+**kvmu takes ~1.8x the wall time, and memory is at parity.**
+
+It was **6.9x and 16x** before the two fixes below; the first measurement is kept
+because what it pointed at was not what anyone would have guessed.
 
 Note the guest's *own* printk timestamps say 0.62s vs 0.75s -- nearly equal --
 and that is **not** a usable number: under kvmu the guest derives its timebase
@@ -1415,7 +1418,7 @@ Faults outnumber console exits 5:1, and at a few microseconds each for signal
 delivery plus a page-table walk plus one `mmap` they account for essentially the
 whole gap. The console is the obvious suspect and is **not** the problem.
 
-The two concrete targets, in order:
+The two fixes, both single-file, and their effect:
 
 1. **A CR3 write flushes the entire shadow window.** `write_cr` calls
    `flush_all()`, which `PROT_NONE`s the whole 64TB reservation, so every
@@ -1430,7 +1433,21 @@ The two concrete targets, in order:
    That is the 1GB RSS. `mincore` says which pages are actually resident; the
    rest are zero and need not be touched.
 
-Neither is architectural. Both are single-file changes.
+**Result: faults fell from 207,763 to 17,993 (11.5x) and wall time from 4.73s to
+0.79s (6.0x). RSS went from 1027MB to 66MB, against real KVM's 62MB.**
+
+The CR3 change is the interesting one, and it is not a heuristic: Linux marks
+kernel mappings *global* exactly so that real hardware does not flush them on a
+CR3 write either. kvmu was being **more** aggressive than the CPU it emulates.
+The low-half layout is what makes it checkable, since the user band
+`[512GB, 16TB)` is contiguous and disjoint from kernel text below it and the
+direct map, vmalloc and vmemmap above.
+
+What remains of the 1.8x is now dominated by port I/O: ~36k exits, two per
+console byte, since the boot log goes out through an 8250 one character at a
+time. That is a real cost but a well-understood one, and it is the guest's
+console configuration as much as kvmu's overhead -- the command line asks for
+both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
 
 ### What is left (beyond DoD)
 
@@ -1442,10 +1459,10 @@ initramfs with no drives.
 2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
 3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.
-4. **Performance** — measured: **6.9x** real KVM on wall time, **16x** on
-   memory. The bottleneck is *not* the console but the 200k shadow-MMU faults
-   caused by flushing the whole window on every CR3 write; see above for the two
-   fixes.
+4. **Performance** — **1.8x** real KVM on wall time, memory at parity (66MB vs
+   62MB), after fixing the CR3 over-flush and the guest-RAM copy. What is left is
+   mostly port I/O: two exits per console byte, doubled because the guest asks
+   for both `earlyprintk` and `console=ttyS0`.
 
 Reproduce with `scripts/fc-build-patched.sh`. Note the two host prerequisites it
 documents: the build deps (`libclang-dev`, `cmake`, `libseccomp-dev`) and

@@ -278,6 +278,14 @@ pub struct Shadow {
     base: u64,
     len: u64,
     backings: Vec<Backing>,
+    /// The guest's user address range, `[start, end)`.
+    ///
+    /// Everything outside it is kernel: in the low-half layout that is text and
+    /// modules *below* the user band, and the direct map, vmalloc and vmemmap
+    /// *above* it. Linux shares those across every address space -- which is why
+    /// it marks them global and why a CR3 write does not flush them on real
+    /// hardware either.
+    user: (u64, u64),
 }
 
 impl Shadow {
@@ -306,7 +314,7 @@ impl Shadow {
             unsafe { libc::munmap(p, len as usize) };
             return Err(std::io::Error::other("shadow window moved from requested base"));
         }
-        Ok(Self { base, len, backings: Vec::new() })
+        Ok(Self { base, len, backings: Vec::new(), user: (0, u64::MAX) })
     }
 
     pub fn base(&self) -> u64 {
@@ -421,6 +429,29 @@ impl Shadow {
     /// One syscall regardless of how much was mapped.
     pub fn flush_all(&self) {
         self.blank(self.base, self.len);
+    }
+
+    /// Drop only the guest's *user* mappings, which is what a CR3 write really
+    /// invalidates.
+    ///
+    /// `flush_all` on every CR3 write was costing 200k redundant faults per
+    /// boot: it threw away kernel text, the direct map, vmalloc and vmemmap as
+    /// well, all of which are identical in every address space, so the guest
+    /// re-faulted its way back to the same mappings after each context switch.
+    /// User mappings genuinely do differ per process and must go.
+    pub fn flush_user(&self) {
+        let (start, end) = self.user;
+        let lo = start.max(self.base);
+        let hi = end.min(self.base + self.len);
+        if hi > lo {
+            self.blank(lo, hi - lo);
+        }
+    }
+
+    /// Set the guest's user address range. Outside it, mappings survive a CR3
+    /// write.
+    pub fn set_user_range(&mut self, start: u64, end: u64) {
+        self.user = (start, end);
     }
 
     /// Replace a range with the reserved `PROT_NONE` state.

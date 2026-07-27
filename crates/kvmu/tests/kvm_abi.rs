@@ -52,6 +52,10 @@ fn firecracker_setup(slot: u64) -> (kvmu::kvm::VcpuFd, u64) {
             arena_len: 1 << 20,
             shadow_base: 0x0000_3000_0000_0000 + slot * 0x100_0000_0000,
             shadow_len: 1 << 30,
+            // These tests drive the guest in ring 0 only, so the split never
+            // matters; keep the whole window on the kernel side of it.
+            user_va_start: 0,
+            user_va_end: 0,
         })
         .expect("create vm");
     vm.set_tss_address(KVM_TSS_ADDRESS as usize).expect("set tss");

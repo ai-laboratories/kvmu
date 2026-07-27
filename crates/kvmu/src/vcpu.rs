@@ -2483,9 +2483,20 @@ impl Vcpu {
             _ => {}
         }
 
-        if flush {
-            if let Some(s) = self.shadow.as_ref() {
-                s.flush_all();
+        if let Some(sh) = self.shadow.as_ref() {
+            match (flush, cr) {
+                // A CR3 write switches address space, so only the *user*
+                // mappings become wrong. Kernel text, the direct map, vmalloc
+                // and vmemmap are identical in every address space -- Linux
+                // marks them global precisely so hardware does not flush them
+                // here either. Dropping the whole window instead cost ~200k
+                // redundant faults per boot, which measured as most of the gap
+                // to real KVM.
+                (true, 3) => sh.flush_user(),
+                // CR0.WP / CR4.SMEP / SMAP change what *every* existing mapping
+                // is allowed to do, so those really do need the lot.
+                (true, _) => sh.flush_all(),
+                _ => {}
             }
         }
     }
