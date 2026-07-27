@@ -207,6 +207,25 @@ open(path, "w").write(s.replace(old, new))
 print("    patched __phys_addr_nodebug")
 PYEOF
 
+A=arch/x86/mm/maccess.c
+echo "==> $A  (kernel text is below TASK_SIZE_MAX in this layout)"
+# copy_from_kernel_nofault_allowed() decides "is this a kernel address?" with
+# `vaddr >= TASK_SIZE_MAX + PAGE_SIZE`, i.e. it assumes every kernel address is
+# above the user range. In the low-half layout the direct map, vmalloc and
+# vmemmap still are, but the **kernel image and modules are not** -- they sit at
+# 1-2GB, far below TASK_SIZE_MAX. So the test rejects every kernel text address
+# and copy_from_kernel_nofault() returns -ERANGE for all of them.
+#
+# The visible cost is that every oops prints "Code: Unable to access opcode
+# bytes at 0x..." instead of the instruction bytes, which blinds exactly the
+# diagnostic you most want when debugging this port. It also silently disables
+# any other nofault read of kernel text (kprobes, ftrace, bpf).
+#
+# Userspace cannot reach [__START_KERNEL_map, MODULES_END) -- it is held above
+# 512GB by CONFIG_DEFAULT_MMAP_MIN_ADDR -- so the range is unambiguously kernel.
+sed -i "s|\treturn vaddr >= TASK_SIZE_MAX + PAGE_SIZE \&\&|\tif (vaddr >= __START_KERNEL_map \&\& vaddr < MODULES_END)\n\t\treturn true;\n\n\treturn vaddr >= TASK_SIZE_MAX + PAGE_SIZE \&\&|" $A
+sed -i "s|#include <linux/kernel.h>|#include <linux/kernel.h>\n#include <linux/pgtable.h>|" $A
+
 echo "==> $M  (-mcmodel=kernel -> -mcmodel=small, + pin the stack-protector segment)"
 # GCC picks the stack-protector canary's segment from the *code model*:
 # CM_KERNEL implies %gs, everything else implies %fs (the glibc TLS convention).

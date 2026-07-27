@@ -420,38 +420,197 @@ metal, so one vmlinux boots on both. Verified by A/B — the *old* kernel under 
 *new* kvmu still reproduces the old WARN and panic exactly, so none of the kvmu
 changes altered existing behaviour. 128 tests still pass.
 
-### Where the Firecracker boot stops now — nothing drives the clock
+### **The guest clock — done, and the guest now keeps time**
 
-The guest completes `setup_local_APIC()` and then goes **completely silent**: no
-exits, no faults, no MMIO. A pure in-guest spin that touches nothing trappable.
+`Vcpu::advance_clock()` had no callers outside the test suite. It has two now:
 
-Measured over a 20s traced run (`KVMU_DEBUG=1`):
+* **A `kvmu-tick` thread**, started lazily by `VcpuFd::run()`, which does nothing
+  but deliver `KICK_SIGNAL` to the vCPU thread at 1kHz. Real KVM advances guest
+  timers in the kernel, so Firecracker has no timer thread to lend us. The thread
+  deliberately touches no device state: the vCPU services its own clock from the
+  trap handler, so every device mutation stays on the thread that owns it.
+* **The run loop**, on each pass, because a vCPU parked on `hlt` is not executing
+  and so cannot be signalled — the tick meant to wake it would never land.
 
-| evidence | value |
-|---|---|
-| IO exits | 9928 in / 9860 out on ports `0x3F8`/`0x3FD` — the console, working |
-| LAPIC MMIO faults | 108, one pass of `setup_local_APIC()`, then nothing |
-| **injected vectors** | **3, all `vector=14` (#PF), all early** |
-| **PIT (`0x40-0x43`) / PIC (`0x20-0x21`) traffic** | **none** |
+Result: `jiffies` advances, and the guest calibrates itself against our 8254:
 
-Zero timer interrupts have ever been delivered. `jiffies` therefore never
-advances, and the guest is sitting in the first thing after `late_time_init()`
-that waits on it:
-
-```c
-	/* calibrate_delay_converge(): wait for "start of" clock tick */
-	ticks = jiffies;
-	while (ticks == jiffies)
-		;		/* spins natively forever -- invisible to kvmu */
+```
+[    0.000000] tsc: Using PIT calibration value
+[    0.000000] tsc: Detected 3303.534 MHz processor
+[    0.001576] Calibrating delay loop (skipped) ... 6707.03 BogoMIPS
 ```
 
-This is not a new discovery so much as the arrival of the gap already listed in
-the roadmap. Every piece exists and is unit-tested — `Vcpu::advance_clock()`
-turns host time into a PIT tick, through the PIC, into a vector; `IrqLine` is
-lock-free and safe to raise from another thread; `KICK_SIGNAL` (`SIGUSR1`) pulls
-the vCPU out of running guest code and is covered by a test that would hang
-rather than pass by accident. What is missing is that **nothing calls
-`advance_clock()`**: outside the test suite it has no callers at all.
+Timestamps advance from here on, which they never did before.
+
+**Two signal-handling bugs the tick exposed**, both worth keeping in mind because
+each looked like guest corruption rather than a host bug:
+
+1. **The kick nested inside a trap handler.** `sa_mask` was empty, so a tick could
+   interrupt a `SIGSEGV` mid-emulation and build an interrupt frame from a
+   half-updated register file. Fixed by adding `KICK_SIGNAL` to `sa_mask` — and
+   only that: faults must stay deliverable, because the delivery path writes the
+   interrupt frame to the guest stack and legitimately takes a shadow-MMU fault.
+2. **The kick was accepted anywhere `CURRENT` was set.** `in_guest` short-circuited
+   to true for `KICK_SIGNAL` regardless of RIP, so a tick landing in the entry
+   trampoline or in host-side emulation captured *our* registers into the guest
+   register file — the §9 gotcha, arriving from a new direction. Now a kick is
+   taken only when RIP is genuinely in the arena or the shadow window; otherwise
+   it is dropped, which costs nothing because the vector is already pending and
+   is delivered at the next entry.
+
+Both presented identically: the guest executing garbage and dying on `SIGILL`.
+
+### Three more first-contact bugs, found and fixed
+
+**CPUID subleaf enumeration was an infinite loop.** `lookup_cpuid` fell back to a
+leaf's *first* entry when it had no entry for the requested subleaf. For a
+subleaf-indexed leaf that is not an approximation, it is a hang: Linux's
+`detect_extended_topology()` walks leaf `0xB` until a subleaf reports level type
+0, and answering every subleaf with subleaf 0's `ecx=0x100` (type 1) meant it
+never stopped. Caught it live at **subleaf 3,978,913**, 243MB of trace in 45
+seconds. Now `SUBLEAF_INDEXED_CPUID` leaves read back as zero for any subleaf we
+do not describe, and leaf `0xB` has a proper terminating subleaf 2.
+
+**`int3` was not handled at all.** Linux uses `int3` as a mechanism, not just for
+debuggers: `text_poke_bp()` parks one on an instruction it is rewriting so other
+CPUs trap into an emulator while the patch lands. `SIGTRAP` was not even in the
+`sigaction` list, so the host default action killed the process. Now reflected as
+guest vector 3. #BP is a *trap*: RIP has already advanced past the `int3`, which
+is exactly what #BP pushes, so unlike the privileged-instruction path RIP must
+**not** be rewound.
+
+**`stac`/`clac` were undecoded.** Once the guest turns on SMAP (`cr4=0x3106b0`)
+it brackets every deliberate user-memory access with them, and both `#UD` at
+CPL > 0 so they arrive as traps. Added to the `0f 01` mod=3 table (`/1` with
+rm=2 and rm=3) and emulated by moving `RFLAGS.AC`. `mmu::translate` documents
+that SMAP's AC override is the caller's job — that caller now exists, and masks
+`CR4.SMAP` out of the walk when AC is set.
+
+### **The shadow MMU was never invalidated by the guest** — the big one
+
+`__text_poke` died on its own `BUG_ON(memcmp(addr, opcode, len))`. Fixing the
+oops printer first (below) made the registers legible and gave it away: `R08 =
+0x3e` was the byte being written, `RAX = 0xb2` the memcmp difference, and
+`0x3e + 0xb2 = 0xf0` — the original `lock` prefix. **The write never landed.**
+
+The trace showed exactly one shadow fault on the poking page for the whole boot,
+and none at all on the text page being verified. Reading the code explained why:
+
+```rust
+Insn::Sgdt | Insn::Sidt | ... | Insn::Wbinvd | Insn::Invd | Insn::Invlpg
+| Insn::Lmsw | Insn::Smsw => self.resume(uc, next),      // <- invlpg: a no-op
+```
+
+`Shadow::invlpg()` and `Shadow::flush_all()` both existed, were documented here
+as working, and were **unit-tested** — and had *zero callers*. `write_cr` simply
+recorded CR3 without touching the shadow. So the guest could change a PTE, flush
+the TLB, and keep right on using the stale host mapping.
+
+For `__text_poke` that is fatal, because it repoints **one** scratch page at each
+frame it patches in turn:
+
+| step | what the guest does | what kvmu did |
+|---|---|---|
+| poke #1 | point `poking_addr` at frame A, write | fault, map → A, write lands ✓ |
+| | `pte_clear` + `invlpg(poking_addr)` | **ignored**, mapping survives |
+| poke #2 | point `poking_addr` at frame B, write | no fault — write lands on **A** |
+| | `memcmp` frame B's text | unchanged → `BUG_ON` |
+
+Now `Insn::Invlpg` carries its effective address (the decoder already computed
+one for `lgdt`/`lidt`) and drops that page, and `write_cr` flushes the window —
+but **only when a bit that changes translation actually changes**. The first
+version flushed on every CR0/CR3/CR4 write, which was so slow the guest's own
+timing loops failed (`tsc: Unable to calibrate against PIT`); CR0.TS alone is
+rewritten on every FPU switch.
+
+**This was not a small bug.** With correct invalidation the guest immediately
+started seeing memory it had been reading stale, and behaved differently:
+
+```
+ before: ACPI: Early table checksum verification disabled   (garbage tables)
+         APIC: Switch to virtual wire mode setup
+         NR_IRQS: 4352, nr_irqs: 24, preallocated irqs: 16
+ after:  ACPI: Core revision 20220331                       (MADT parsed)
+         APIC: Switch to symmetric I/O mode setup
+         NR_IRQS: 4352, nr_irqs: 32, preallocated irqs: 0
+```
+
+### Two consequences of the guest finally reading correct memory
+
+**The timer moved to the I/O APIC.** In symmetric I/O mode the guest masks the
+8259 and routes the same line through the I/O APIC, so feeding only the PIC meant
+the tick stopped. `advance_clock()` now offers a channel-0 tick to both, on GSI 0
+and GSI 2 (where the ACPI interrupt source override conventionally puts it); a
+masked redirection entry yields nothing, so offering both is safe.
+
+**The guest stopped being able to calibrate its TSC — correctly.** Firecracker's
+MADT declares no PC-AT 8259, so `nr_legacy_irqs()` is 0 and
+`pit_calibrate_tsc()` returns `ULONG_MAX` without measuring anything:
+
+```c
+	if (!has_legacy_pic()) {
+		udelay(10 * USEC_PER_MSEC); ...
+		return ULONG_MAX;
+	}
+```
+
+That is what real Firecracker guests do too — they take the TSC frequency from
+**CPUID leaf 0x15** instead, and our table stopped at leaf `0xb`. Added leaf 0x15
+(crystal ratio) and 0x16 (base MHz), with the frequency **measured** from the
+host TSC at startup rather than invented: guest `rdtsc` executes natively, so the
+guest's TSC frequency *is* the host's and can only be reported, never chosen.
+
+### Oops output was blind, and that was a low-half port bug
+
+Every oops in this project's history printed `Code: Unable to access opcode bytes
+at 0x...`. The cause was in the guest kernel, not kvmu:
+
+```c
+bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size)
+{
+	return vaddr >= TASK_SIZE_MAX + PAGE_SIZE && __is_canonical_address(...);
+}
+```
+
+It assumes every kernel address is above the user range. In the low-half layout
+the direct map, vmalloc and vmemmap still are — but the **kernel image and
+modules are not**: they sit at 1–2GB, far below `TASK_SIZE_MAX` (≈16TB). So the
+test rejected every kernel text address, `copy_from_kernel_nofault()` returned
+`-ERANGE`, and `show_opcodes()` fell through to the failure message. It also
+silently disabled every other nofault read of kernel text (kprobes, ftrace, bpf).
+
+`kernel/lowhalf.sh` now also allows `[__START_KERNEL_map, MODULES_END)`, which
+userspace cannot reach anyway (it is held above 512GB by
+`CONFIG_DEFAULT_MMAP_MIN_ADDR`). Oopses print their instruction bytes now:
+
+```
+Code: ... e8 8d 82 8d 00 85 c0 0f 84 a9 fe ff ff <0f> 0b 48 c7 05 ...
+```
+
+That is what made the `__text_poke` bug above findable, so it paid for itself
+immediately.
+
+### Where the Firecracker boot stops now — the jump to userspace
+
+**The guest kernel now boots to completion.** 210 distinct kernel log lines,
+against 27 at the start of this session:
+
+```
+[    0.314366] Freeing initrd memory: 3612K
+[    0.378595] sched_clock: Marking stable (339271321, 35324344)->(2534293151, -2159697486)
+[    0.399408] Loading compiled-in X.509 certificates
+[    0.401733] zswap: loaded using pool lzo/zbud
+[    0.436998] Freeing unused kernel image (initmem) memory: 1564K
+Error: RunWithoutApiError(Shutdown(GenericError))
+```
+
+Driver init, netlink, IPv6, PF_PACKET, PF_VSOCK, taskstats, X.509, zswap, and the
+initramfs **unpacked**. `Freeing unused kernel image (initmem)` is the last thing
+`kernel_init()` prints before it execs `/init` — so the guest dies on its **first
+entry into userspace**, which is exactly the one piece listed below as built and
+validated but never wired in.
+
+Nothing here is mysterious; it is the next scheduled task arriving on time.
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -816,8 +975,8 @@ bare metal (no nested virt exposed to the guest)
 └── ordinary cloud VM          <- no /dev/kvm, unprivileged
     └── kvmu                   <- our userspace "KVM"
         └── Firecracker        <- unmodified, recompiled against the facade
-            └── microVM        <- Linux runs start_kernel past setup_local_APIC,
-                                  then waits for a timer tick   ***** WE ARE HERE
+            └── microVM        <- Linux boots to completion, unpacks the
+                                  initramfs, dies entering /init  **** WE ARE HERE
 ```
 
 | piece | state |
@@ -834,49 +993,43 @@ bare metal (no nested virt exposed to the guest)
 | guest reaches `setup_arch` → `mm_init` → `sched_init` | **working** |
 | guest-observable IF (paravirt IF word) | **working** — the WARN is gone |
 | guest reaches `rcu_init`, `console_init`, `setup_local_APIC` | **working** |
-| **a clock driving `advance_clock()`** | **blocked** — no caller, so `jiffies` never moves |
+| guest clock: `kvmu-tick` thread + run-loop advance | **working** — TSC calibrated from the PIT |
+| CPUID subleaf enumeration | **working** — indexed leaves terminate |
+| `int3` reflected as #BP; `stac`/`clac` + SMAP AC override | **working** |
+| shadow invalidation (`invlpg`, CR0/CR3/CR4) | **working** — was silently a no-op |
+| ACPI/MADT, symmetric I/O mode, I/O APIC timer routing | **working** |
+| TSC frequency via CPUID 0x15/0x16, measured from the host | **working** |
+| oops output (`Code:` bytes) | **working** — low-half `maccess.c` fix |
+| **guest kernel boots to `/init`** | **working** — 210 log lines, initramfs unpacked |
+| **entry into guest userspace** | **blocked** — the next task, see below |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step — make IF observable to the guest
+### Next step — enter guest userspace
 
-Debugging is now *easy*: *the guest talks*. Any further failure prints itself.
+The kernel side is done. What remains for the Definition of Done is the handoff
+to `/init`, and both halves of it are already built and validated in isolation
+(§3, "Segment bases" and `scripts/probe-primitives.c`); they have simply never
+been connected, because until now nothing ever reached userspace.
 
-The blocker is that `pushfq`/`popfq` cannot be trapped (above). Three ways out,
-and only one survives contact with the constraints:
+1. **Syscall User Dispatch.** A guest-userspace `syscall` must arrive as `SIGSYS`
+   rather than executing against the *host* kernel. The primitive is measured and
+   works in all three target environments. Remember it is a **trap**: `syscall`
+   has already advanced RIP and left the return address in RCX, so unlike the
+   privileged-instruction path RIP must not be rewound.
+2. **FS base.** Tracked in `sregs` today but deliberately *not* applied, because
+   FS is where the **host's** TLS lives and a guest FS base makes the signal
+   handler fault on its first libc call. The handler has to restore the host FS
+   in RIP-relative asm before any Rust runs. GS is already handed to the guest
+   outright and is the working model for this.
+3. **CPL.** `user: false` is currently hard-coded at the fault-translation call
+   site; guest userspace has to be distinguished so the shadow MMU applies user
+   permissions, SMEP and SMAP correctly. The stac/clac work above already put the
+   AC half of that in place.
 
-* **Give the guest real IOPL=3** so `cli`/`sti` act on the real IF — needs
-  `CAP_SYS_RAWIO`, which we do not have, and clearing the *real* IF in ring 3
-  would wedge the host anyway. **Dead.**
-* **Make `pushfq` fault** — it only writes the stack, so the only lever is
-  marking the guest kernel stack non-writable, which would trap *every* push.
-  **Dead.**
-* **Paravirtualise IF into guest memory.** The guest kernel already carries our
-  patches (`kernel/lowhalf.sh`), so this is in keeping, and it is what Xen PV
-  does with `vcpu_info->evtchn_upcall_mask`. **This is the plan.**
-
-Sketch:
-
-1. Add a guest global (`kvmu_irq_flag`, plus a `kvmu_irq_pending` byte) and
-   rewrite `arch/x86/include/asm/irqflags.h` so `arch_local_save_flags`,
-   `arch_local_irq_disable/enable/restore` and `irqs_disabled_flags` read and
-   write it instead of using `pushfq`/`popfq`. A plain memory access — **no trap,
-   native speed**, which is the guiding principle for this project.
-2. Early handshake so kvmu learns the address: one trapping instruction (magic
-   `out`) carrying the physical address of the flag. Until it fires, kvmu falls
-   back to today's `cli`/`sti` tracking.
-3. kvmu reads/writes that guest memory as the authoritative IF: injection gating,
-   masking on an interrupt gate, and restoring on `iret`.
-4. Because re-enabling is now a plain store, kvmu gets no chance to deliver a
-   held-off interrupt — so `arch_local_irq_enable/restore` must check
-   `kvmu_irq_pending` and trap only when something is actually waiting. Exactly
-   Xen's design, and it keeps the common path trap-free.
-5. `cli`/`sti` interception stays as the backstop for `entry_64.S` and other asm.
-
-After that: the stale-CR2 / unreadable-kernel-text symptom noted above, then
-`irqfd`/`ioeventfd` pumping and a timer thread calling `advance_clock()`, which
-is what virtio and the guest's timebase will need.
+Only then is the remaining list worth touching: `irqfd`/`ioeventfd` pumping for
+virtio, and PKU isolation (bring-up only — not for untrusted guests).
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
@@ -1018,5 +1171,21 @@ with none of the `kernel/` patches applied.
 * **A signal handler must not assume the trapped context is the guest's.** A
   fault taken inside `kvmu_guest_enter` carries trampoline state, not guest
   state; capturing it into `Vcpu::regs` corrupts the register file (§6).
+* **A primitive with no callers is not a working feature.** `Shadow::invlpg()`
+  and `Shadow::flush_all()` were both implemented, unit-tested and described in
+  this file as working, while nothing in the instruction path ever called them.
+  The unit tests passed because they called the MMU directly. When a subsystem is
+  documented as working, check what *invokes* it, not just that it exists.
+* **An asynchronous kick must be treated more carefully than a fault.** It can
+  land anywhere the vCPU thread happens to be, including inside another signal
+  handler and inside our own trampolines, where the ucontext is not the guest's.
+  Block it in `sa_mask` and accept it only when RIP is genuinely guest code.
+* **A CPUID leaf that ignores its subleaf must not answer for one that does not.**
+  Guests enumerate subleaf-indexed leaves until one reads back zero; answering
+  from the leaf's first entry turns enumeration into an infinite loop.
+* **`int3` is a kernel mechanism, not a debugger artefact.** `text_poke_bp()`
+  uses it to patch alternatives and static keys, so `SIGTRAP` has to be handled
+  during ordinary boot. Like SUD's `SIGSYS` it is a *trap* — RIP is already past
+  the instruction and must not be rewound.
 * **`mmap` is signal-handler safe; the Rust heap is not.** The shadow-MMU fill
   path is deliberately allocation-free for this reason.

@@ -47,6 +47,32 @@ extern "C" {
 /// code it is harmless -- the interrupt is delivered at the next guest entry.
 pub const KICK_SIGNAL: c_int = libc::SIGUSR1;
 
+/// The host's TSC frequency in Hz, measured once and cached.
+///
+/// The guest's `rdtsc` executes natively on the host TSC, so the guest's TSC
+/// frequency *is* the host's -- it cannot be chosen, only reported. It has to be
+/// reported, though: a Firecracker guest has no legacy PIC in its MADT, so
+/// `pit_calibrate_tsc()` refuses to run and CPUID leaf 0x15 is the only channel
+/// left for telling the guest how fast its clock ticks.
+pub fn host_tsc_hz() -> u64 {
+    static TSC_HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TSC_HZ.get_or_init(|| {
+        // SAFETY: rdtsc is unprivileged and has no side effects.
+        let rdtsc = || unsafe { core::arch::x86_64::_rdtsc() };
+        let (t0, c0) = (now_ns(), rdtsc());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (t1, c1) = (now_ns(), rdtsc());
+        let (dt, dc) = (t1.saturating_sub(t0), c1.saturating_sub(c0));
+        if dt == 0 {
+            return 0;
+        }
+        // Round to the nearest 1kHz; the guest divides by this and a jittery
+        // last digit only adds noise to its timebase.
+        let hz = (dc as u128 * 1_000_000_000u128 / dt as u128) as u64;
+        (hz + 500) / 1000 * 1000
+    })
+}
+
 /// Host monotonic time in nanoseconds, the timebase every in-kernel device
 /// derives from. `clock_gettime` is async-signal-safe and resolves through the
 /// vDSO, so this is callable from the trap handler without a syscall.
@@ -74,6 +100,13 @@ const MSR_EFER: u32 = 0xc000_0080;
 const KVMU_CPUID_LEAF: u32 = 0x4000_0010;
 /// `KVMU` in each of EBX/ECX/EDX of [`KVMU_CPUID_LEAF`].
 const KVMU_SIGNATURE: u32 = u32::from_le_bytes(*b"KVMU");
+/// CPUID leaves whose result depends on the subleaf in ECX. For these, an
+/// undescribed subleaf must read back as zero rather than falling back to the
+/// leaf's first entry -- guests use an all-zero subleaf as the terminator when
+/// enumerating, so the fallback turns enumeration into an infinite loop.
+const SUBLEAF_INDEXED_CPUID: [u32; 9] =
+    [0x4, 0x7, 0xb, 0xd, 0xf, 0x10, 0x12, 0x14, 0x1f];
+
 /// Where the guest publishes the guest-physical address of its paravirt IF
 /// word. Writing 0 disables the mechanism again.
 const MSR_KVMU_PV_IRQ: u32 = 0x4b56_4d20;
@@ -205,6 +238,10 @@ const RFLAGS_IF: u64 = 1 << 9;
 const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_NT: u64 = 1 << 14;
 const RFLAGS_RF: u64 = 1 << 16;
+/// Alignment check, and -- far more importantly here -- the flag that lets a
+/// supervisor access reach a user page while CR4.SMAP is on.
+const RFLAGS_AC: u64 = 1 << 18;
+const CR4_SMAP: u64 = 1 << 21;
 /// CF PF AF ZF SF OF DF -- the flags ring 3 can actually set. IF and IOPL are
 /// the host's and must not be taken from a guest-supplied RFLAGS image.
 const RFLAGS_GUEST_SETTABLE: u64 = 0x8d5;
@@ -766,6 +803,7 @@ impl Vcpu {
                 libc::SIGILL,
                 libc::SIGSYS,
                 libc::SIGFPE,
+                libc::SIGTRAP,
                 KICK_SIGNAL,
             ] {
                 libc::sigaction(sig, &sa, std::ptr::null_mut());
@@ -913,11 +951,18 @@ impl Vcpu {
             fetch: err & 0x10 != 0,
         };
 
+        // RFLAGS.AC suspends SMAP for this access. mmu::translate deliberately
+        // leaves that override to its caller, which is here.
+        let cr4 = if self.regs.rflags & RFLAGS_AC != 0 {
+            self.sregs.cr4 & !CR4_SMAP
+        } else {
+            self.sregs.cr4
+        };
         let w = crate::mmu::translate(
             &self.mem,
             self.sregs.cr0,
             self.sregs.cr3,
-            self.sregs.cr4,
+            cr4,
             self.sregs.efer,
             addr,
             acc,
@@ -1154,12 +1199,28 @@ impl Vcpu {
     pub fn advance_clock(&mut self, now_ns: u64) -> Option<u8> {
         self.clock_ns = now_ns;
 
-        // The PIT's channel 0 drives legacy IRQ0 through the PIC, which turns it
-        // into a vector. Both have to be present for that path to mean anything.
-        if let (Some(pit), Some(pic)) = (self.pit.as_mut(), self.pic.as_mut()) {
-            if pit.poll_irq0(now_ns) {
+        // The 8254's channel-0 output is wired to *both* interrupt controllers,
+        // and which one is listening depends on how far the guest has got:
+        // early boot runs the 8259 in virtual-wire mode, and once the guest has
+        // parsed the MADT it masks the PIC and routes the same line through the
+        // I/O APIC ("Switch to symmetric I/O mode setup"). Feeding only the PIC
+        // means the tick simply stops once the guest switches over.
+        let tick = self.pit.as_mut().is_some_and(|pit| pit.poll_irq0(now_ns));
+        if tick {
+            if let Some(pic) = self.pic.as_mut() {
                 pic.raise(0);
             }
+            // GSI 0 is the pin the PIT is wired to; GSI 2 is where the ACPI
+            // interrupt source override conventionally moves it. A masked
+            // redirection entry yields nothing, so offering both is safe.
+            for gsi in [0usize, 2] {
+                if let Some(v) = self.ioapic.as_mut().and_then(|io| io.raise(gsi)) {
+                    self.irq.raise(v);
+                    return Some(v);
+                }
+            }
+        }
+        if let Some(pic) = self.pic.as_mut() {
             if let Some(vector) = pic.acknowledge() {
                 self.irq.raise(vector);
                 return Some(vector);
@@ -1493,6 +1554,27 @@ impl Vcpu {
             return;
         }
 
+        if sig == libc::SIGTRAP {
+            // `int3`. Linux uses it as a *mechanism*, not just for debuggers:
+            // text_poke_bp() parks an int3 on an instruction it is patching so
+            // other CPUs trap into an emulator while the rewrite lands, which
+            // is how alternatives and static keys are applied. So this fires
+            // during ordinary boot and has to be reflected, not treated as an
+            // error.
+            //
+            // #BP is a trap: the CPU has already advanced RIP past the `int3`,
+            // and that is exactly the value #BP pushes -- so unlike the
+            // privileged-instruction path, RIP must not be rewound.
+            self.regs.load_from(&*uc);
+            if self.inject_exception(3, None).is_ok() {
+                self.regs.store_to(&mut *uc);
+            } else {
+                let rip = self.regs.rip;
+                self.exit_to_host(uc, Exit::Fault { rip, addr: rip });
+            }
+            return;
+        }
+
         // A fault inside the entry trampoline is the guest stack not yet being
         // shadowed, taken *before* the guest register file has been installed.
         // The ucontext holds trampoline state, so capturing it into `self.regs`
@@ -1724,6 +1806,18 @@ impl Vcpu {
                 }
                 self.resume(uc, next);
             }
+            // SMAP's escape hatch. The guest kernel brackets every deliberate
+            // access to user memory with stac/clac; without them CR4.SMAP would
+            // make copy_from_user() fault. Both #UD at CPL > 0, so they arrive
+            // here rather than executing.
+            Insn::Stac => {
+                self.regs.rflags |= RFLAGS_AC;
+                self.resume(uc, next);
+            }
+            Insn::Clac => {
+                self.regs.rflags &= !RFLAGS_AC;
+                self.resume(uc, next);
+            }
             Insn::Cli => {
                 self.set_irq_enabled(false);
                 self.resume(uc, next);
@@ -1811,8 +1905,23 @@ impl Vcpu {
                 }
             }
             Insn::Sgdt | Insn::Sidt | Insn::Ltr | Insn::Lldt
-            | Insn::Str | Insn::Sldt | Insn::Wbinvd | Insn::Invd | Insn::Invlpg
+            | Insn::Str | Insn::Sldt | Insn::Wbinvd | Insn::Invd
             | Insn::Lmsw | Insn::Smsw => self.resume(uc, next),
+
+            // Dropping one page from the shadow. This was previously a no-op,
+            // which is silent and destructive: the guest changes a PTE, flushes
+            // the TLB expecting the new translation to take effect, and instead
+            // keeps writing through the *old* host mapping. Linux's
+            // __text_poke() does exactly that -- it repoints one scratch page at
+            // each frame it patches in turn -- so every poke after the first
+            // landed on the frame the previous one had used.
+            Insn::Invlpg(m) => {
+                let ea = self.effective_address(&m, next);
+                if let Some(s) = self.shadow.as_ref() {
+                    s.invlpg(ea);
+                }
+                self.resume(uc, next);
+            }
 
             Insn::Rdtsc | Insn::Rdtscp => {
                 // These execute natively; reaching here means the CPU trapped for
@@ -1873,6 +1982,30 @@ impl Vcpu {
     }
 
     fn write_cr(&mut self, cr: u8, v: u64) {
+        // Only the bits that change how a translation *resolves* may flush the
+        // shadow. CR0.TS is rewritten on every FPU context switch and CR4 gets
+        // touched for non-paging reasons too; flushing on those would rebuild
+        // the whole window thousands of times a second, which is slow enough to
+        // break the guest's own timing loops (it showed up as
+        // "tsc: Unable to calibrate against PIT").
+        const CR0_PAGING: u64 = (1 << 16) | (1 << 31); // WP, PG
+        const CR4_PAGING: u64 = (1 << 4)   // PSE
+            | (1 << 5)                     // PAE
+            | (1 << 7)                     // PGE
+            | (1 << 12)                    // LA57
+            | (1 << 17)                    // PCIDE
+            | (1 << 20)                    // SMEP
+            | (1 << 21); // SMAP
+
+        let flush = match cr {
+            0 => (self.sregs.cr0 ^ v) & CR0_PAGING != 0,
+            // Writing CR3 *is* how software asks for a flush, so it counts even
+            // when the value is unchanged.
+            3 => true,
+            4 => (self.sregs.cr4 ^ v) & CR4_PAGING != 0,
+            _ => false,
+        };
+
         match cr {
             0 => self.sregs.cr0 = v,
             2 => self.sregs.cr2 = v,
@@ -1881,15 +2014,31 @@ impl Vcpu {
             8 => self.sregs.cr8 = v,
             _ => {}
         }
+
+        if flush {
+            if let Some(s) = self.shadow.as_ref() {
+                s.flush_all();
+            }
+        }
     }
 
     fn lookup_cpuid(&self, f: u32, i: u32) -> CpuidEntry {
-        self.cpuid
-            .iter()
-            .find(|e| e.function == f && e.index == i)
-            .or_else(|| self.cpuid.iter().find(|e| e.function == f))
-            .copied()
-            .unwrap_or(CpuidEntry { function: f, index: i, eax: 0, ebx: 0, ecx: 0, edx: 0 })
+        let zero = CpuidEntry { function: f, index: i, eax: 0, ebx: 0, ecx: 0, edx: 0 };
+        if let Some(e) = self.cpuid.iter().find(|e| e.function == f && e.index == i) {
+            return *e;
+        }
+        // A *subleaf-indexed* leaf must report zeros for a subleaf we do not
+        // describe, because that is how the guest is told to stop walking.
+        // Falling back to the leaf's first entry here is not a harmless
+        // approximation -- it is an infinite loop. Linux's
+        // detect_extended_topology() walks leaf 0xB until a subleaf reports
+        // level type 0, and answering every subleaf with subleaf 0's
+        // `ecx=0x100` (type 1) hung the boot at subleaf ~4,000,000.
+        if SUBLEAF_INDEXED_CPUID.contains(&f) {
+            return zero;
+        }
+        // Everything else ignores ECX, exactly as hardware does.
+        self.cpuid.iter().find(|e| e.function == f).copied().unwrap_or(zero)
     }
 }
 
@@ -1962,7 +2111,7 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
 
     vec![
         // Leaf 0: highest standard leaf, and the vendor string.
-        e(0x0, 0, 0xb, v_ebx, v_ecx, v_edx),
+        e(0x0, 0, 0x16, v_ebx, v_ecx, v_edx),
         // Leaf 1: family/model/stepping and the base feature set.
         //   EDX: FPU, VME, DE, PSE, TSC, MSR, PAE, MCE, CX8, APIC, SEP, MTRR,
         //        PGE, MCA, CMOV, PAT, PSE36, CLFSH, MMX, FXSR, SSE, SSE2
@@ -2003,6 +2152,18 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
         // guest concludes a uniprocessor machine.
         e(0xb, 0, 0x0000_0000, 0x0000_0001, 0x0000_0100, 0x0000_0000),
         e(0xb, 1, 0x0000_0000, 0x0000_0001, 0x0000_0201, 0x0000_0000),
+        // Subleaf 2 terminates the topology walk: ECX[15:8] (level type) is 0,
+        // ECX[7:0] echoes the subleaf number, as hardware does.
+        e(0xb, 2, 0x0000_0000, 0x0000_0000, 0x0000_0002, 0x0000_0000),
+        // Leaf 0x15: TSC / core-crystal ratio. This is how a guest with no
+        // legacy PIC learns its TSC frequency -- Firecracker's MADT declares no
+        // 8259, so `pit_calibrate_tsc()` returns immediately without measuring
+        // and the guest would otherwise mark its TSC unstable and have no
+        // timebase at all. Ratio 1:1 with the crystal reported as the measured
+        // host frequency, because guest `rdtsc` *is* host `rdtsc`.
+        e(0x15, 0, 1, 1, host_tsc_hz() as u32, 0),
+        // Leaf 0x16: nominal base frequency in MHz, the coarser fallback.
+        e(0x16, 0, (host_tsc_hz() / 1_000_000) as u32, (host_tsc_hz() / 1_000_000) as u32, 0, 0),
         // Leaf 0x80000000: highest extended leaf.
         e(0x8000_0000, 0, 0x8000_0008, 0, 0, 0),
         // Leaf 0x80000001: SYSCALL (11), NX (20) and long mode (29). NX matters

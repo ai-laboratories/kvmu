@@ -53,6 +53,10 @@ pub enum Insn {
     /// emulated rather than fatal.
     Xgetbv,
     Xsetbv,
+    /// `clac` -- clear RFLAGS.AC, ending a SMAP-permitted user access.
+    Clac,
+    /// `stac` -- set RFLAGS.AC, permitting a supervisor access to a user page.
+    Stac,
     /// `ud2`. Not an instruction we fail to understand -- it is one whose whole
     /// purpose is to raise #UD, and Linux's `WARN()` relies on the handler
     /// decoding a bug-table entry and *continuing*.
@@ -71,7 +75,9 @@ pub enum Insn {
     Sidt,
     Lmsw,
     Smsw,
-    Invlpg,
+    /// `invlpg <mem>` -- carries the effective address, which the shadow MMU
+    /// needs in order to drop exactly that page.
+    Invlpg(MemOperand),
     Ltr,
     Lldt,
     Str,
@@ -287,6 +293,8 @@ pub fn decode(code: &[u8]) -> Option<Decoded> {
                             (7, 1) => Insn::Rdtscp,
                             (2, 0) => Insn::Xgetbv,
                             (2, 1) => Insn::Xsetbv,
+                            (1, 2) => Insn::Clac,
+                            (1, 3) => Insn::Stac,
                             (4, _) => Insn::Smsw,
                             (6, _) => Insn::Lmsw,
                             _ => return simple(Insn::NotPrivileged, i + 1),
@@ -304,7 +312,7 @@ pub fn decode(code: &[u8]) -> Option<Decoded> {
                             3 => Insn::Lidt(ea),
                             4 => Insn::Smsw,
                             6 => Insn::Lmsw,
-                            7 => Insn::Invlpg,
+                            7 => Insn::Invlpg(ea),
                             _ => Insn::NotPrivileged,
                         };
                         simple(insn, len)
@@ -796,7 +804,7 @@ mod tests {
         assert_eq!(l.len, 7);
         // 0f 01 39 = invlpg (rcx), mod=00 rm=001, 3 bytes
         let g = d(&[0x0f, 0x01, 0x39]);
-        assert_eq!(g.insn, Insn::Invlpg);
+        assert!(matches!(g.insn, Insn::Invlpg(_)));
         assert_eq!(g.len, 3);
     }
 
