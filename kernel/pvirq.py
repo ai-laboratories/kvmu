@@ -159,30 +159,35 @@ struct kvmu_pv_irq kvmu_pv_irq __section(".data") = { 0, 0, 0 };
 bool kvmu_pv_irq_on __section(".data") = false;
 
 /*
- * CPUID leaf 0x40000010 reads back "KVMU" in EBX/ECX/EDX under kvmu, and zero
- * under any other hypervisor or on bare metal, so this is safe to probe
- * unconditionally. EAX bit 0 advertises the paravirt IF word; MSR 0x4b564d20
- * is where its physical address goes.
+ * Detect kvmu by writing the paravirt word's physical address to MSR
+ * 0x4b564d20 and reading it back.
+ *
+ * Deliberately *not* CPUID. CPUID faulting is an Intel-only feature
+ * (MSR_MISC_FEATURES_ENABLES), so on an AMD host kvmu cannot intercept `cpuid`
+ * at all and the guest would see the host CPU -- no signature leaf, no
+ * handshake, and then a panic at the first `irqs_disabled()` check. `wrmsr` is
+ * privileged on every x86-64 vendor, so this probe works everywhere.
+ *
+ * Both accesses are the _safe variants: on real KVM or bare metal an unknown
+ * MSR raises #GP, which the exception table turns into an error return. And if
+ * a hypervisor silently ignores unknown MSRs instead, the read-back check still
+ * says "not kvmu". This is why it must run *after* idt_setup_early_handler().
  */
 static void __init kvmu_pv_irq_init(void)
 {
-	unsigned int eax = 0x40000010, ebx = 0, ecx = 0, edx = 0;
 	unsigned long pa;
-
-	native_cpuid(&eax, &ebx, &ecx, &edx);
-	if (ebx != 0x554d564b || ecx != 0x554d564b || edx != 0x554d564b)
-		return;
-	if (!(eax & 1))
-		return;
+	unsigned long long back = 0;
 
 	/* Interrupts are off this early; say so before kvmu starts reading. */
 	kvmu_pv_irq.flag = 0;
 	kvmu_pv_irq.pending = 0;
 	kvmu_pv_irq.cpl = 0;
 	pa = __pa_symbol(&kvmu_pv_irq);
-	asm volatile("wrmsr"
-		     : : "c"(0x4b564d20U), "a"((unsigned int)pa),
-			 "d"((unsigned int)(pa >> 32)));
+
+	if (wrmsrl_safe(0x4b564d20U, pa))
+		return;
+	if (rdmsrl_safe(0x4b564d20U, &back) || back != pa)
+		return;
 
 	/* Only now may the accessors use the word: kvmu knows where it is. */
 	kvmu_pv_irq_on = true;
@@ -191,12 +196,14 @@ static void __init kvmu_pv_irq_init(void)
 asmlinkage __visible void __init x86_64_start_kernel(char * real_mode_data)
 {"""),
     ("kvmu_pv_irq_init call site",
-     """	clear_bss();
+     """	idt_setup_early_handler();
 """,
-     """	clear_bss();
+     """	idt_setup_early_handler();
 
 	/*
-	 * Before anything can call local_irq_disable() and expect
+	 * After the early IDT, because the probe uses the _safe MSR accessors
+	 * and needs #GP to reach an exception-table fixup rather than triple
+	 * faulting; and before anything calls local_irq_disable() and expects
 	 * irqs_disabled() to agree with it.
 	 */
 	kvmu_pv_irq_init();

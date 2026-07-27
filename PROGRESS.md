@@ -1474,6 +1474,51 @@ Finding (2) was four rounds of instrumenting the guest driver to locate, because
 every candidate call in `virtblk_probe` logs before returning `-EINVAL` and the
 one that actually failed -- `virtio_find_vqs` -- does not.
 
+### AMD: the paravirt handshake no longer needs CPUID
+
+CPUID faulting is `arch_prctl(ARCH_SET_CPUID)`, backed by an **Intel** MSR
+(`MSR_MISC_FEATURES_ENABLES`). There is no AMD equivalent, so on an AMD host
+kvmu cannot intercept `cpuid` at all and the guest sees the *host* CPU. That was
+fatal rather than cosmetic: with no signature leaf there is no handshake, no
+paravirt IF, and the boot panics at the first `irqs_disabled()` check.
+
+The handshake never actually needed CPUID. It now probes by writing the paravirt
+word's physical address to MSR `0x4b564d20` and reading it back:
+
+```c
+	if (wrmsrl_safe(0x4b564d20U, pa))                 return;
+	if (rdmsrl_safe(0x4b564d20U, &back) || back != pa) return;
+	kvmu_pv_irq_on = true;
+```
+
+`wrmsr` is privileged on **every** x86-64 vendor, so this works on AMD. Both
+accesses are the `_safe` variants: elsewhere an unknown MSR raises #GP, which the
+exception table turns into an error return, and a hypervisor that silently
+*ignores* unknown MSRs still fails the read-back. That is why the call had to
+move after `idt_setup_early_handler()` — before it there is no #GP handler and
+the fault would triple-fault instead of being fixed up.
+
+Verified both ways with the same vmlinux: under real KVM the probe faults and the
+guest takes the native `cli`/`sti` path; under kvmu it succeeds and the paravirt
+path engages. Both boot the virtio-blk rootfs to `DONE` and halt.
+
+**What AMD still needs**, and it is no longer fatal:
+
+* The guest will see the **host's** CPUID. Two consequences matter. FSGSBASE
+  becoming visible is the serious one -- the guest would set its FS base with an
+  unprivileged `wrfsbase` that never traps, exactly the staleness that broke
+  userspace before. The fix is to stop *hiding* it and start *reading it back*:
+  `rdfsbase` at trap entry, before the trampoline swaps in the host's, so the
+  tracked value cannot go stale however the guest set it. That is better
+  engineering than the current hiding on both vendors.
+* XSAVE/AVX would also become visible. Worth re-testing rather than assuming
+  broken: the host kernel saves and restores the full FPU state across signal
+  delivery, so extended state may already survive a trap.
+
+**ARM hosts are out of scope by design.** kvmu's premise is that guest ISA ==
+host ISA so guest code runs natively; an ARM host running an x86-64 guest is
+emulation, which is the thing this project exists not to do.
+
 ### Performance against real KVM — measured
 
 `scripts/bench-kvm-vs-kvmu.sh`. Same `vmlinux`, same initramfs, both ways: the
