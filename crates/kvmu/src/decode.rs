@@ -78,6 +78,10 @@ pub enum Insn {
     /// `invlpg <mem>` -- carries the effective address, which the shadow MMU
     /// needs in order to drop exactly that page.
     Invlpg(MemOperand),
+    /// `ltr r/m16`, register form. The selector names a TSS descriptor in the
+    /// GDT, and the TSS is where RSP0 lives -- which is the stack an interrupt
+    /// taken in guest ring 3 has to switch to.
+    LtrReg(RegNum),
     Ltr,
     Lldt,
     Str,
@@ -328,6 +332,9 @@ pub fn decode(code: &[u8]) -> Option<Decoded> {
                         0 => Insn::Sldt,
                         1 => Insn::Str,
                         2 => Insn::Lldt,
+                        // Linux always uses the register form (`ltr %w0`); the
+                        // memory form stays a no-op rather than being guessed at.
+                        3 if modrm >> 6 == 3 => Insn::LtrReg((modrm & 7) | (p.rex_b() << 3)),
                         3 => Insn::Ltr,
                         _ => Insn::NotPrivileged,
                     };

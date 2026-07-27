@@ -7,6 +7,7 @@
 //! it.
 
 use kvmu::kvm::{
+    KvmError,
     cap, Kvm, MemoryRegion, VcpuExit, VmLayout, KVM_API_VERSION, KVM_PIT_SPEAKER_DUMMY,
     KVM_TSS_ADDRESS,
 };
@@ -230,8 +231,9 @@ fn mmio_to_an_unbacked_address_reaches_the_vmm() {
     }
     vcpu.complete_io();
 
-    // The guest resumes with the value the VMM supplied.
-    assert!(matches!(vcpu.run().expect("run"), VcpuExit::Unknown));
+    // The guest resumes with the value the VMM supplied, then hits its `hlt`
+    // and parks -- which reports EAGAIN, not an exit.
+    assert!(vcpu.run().is_err(), "the trailing hlt parks the vCPU");
     assert_eq!(
         vcpu.vcpu().regs.rax & 0xffff_ffff,
         0x1234_abcd,
@@ -248,14 +250,19 @@ fn hlt_parks_the_vcpu_instead_of_becoming_an_exit() {
     prepare(&mut vcpu, &[0xf4]);
     vcpu.vcpu().sregs.interrupts_enabled = true;
 
-    let exit = vcpu.run().expect("run");
-    assert!(
-        !matches!(exit, VcpuExit::Hlt),
-        "Hlt must not reach the VMM -- Firecracker treats it as an error"
-    );
+    // A parked vCPU reports EAGAIN rather than any exit at all. Real KVM blocks
+    // inside KVM_RUN and never hands the VMM an exit for an idle vCPU; EAGAIN is
+    // what Firecracker already maps to "handled, call me again", whereas *every*
+    // exit variant -- `Hlt` and `Unknown` alike -- is fatal to it.
+    let err = vcpu.run().expect_err("a parked vCPU must not produce an exit");
+    match err {
+        KvmError::Io(ref e) => assert_eq!(e.raw_os_error(), Some(11), "EAGAIN"),
+        other => panic!("expected EAGAIN, got {other:?}"),
+    }
     assert!(vcpu.is_halted(), "the vCPU should be parked");
 
     // Parked means parked: running again does not spin the guest forward.
+    assert!(vcpu.run().is_err());
     assert!(vcpu.is_halted());
 }
 
@@ -288,13 +295,15 @@ fn a_parked_vcpu_wakes_on_an_interrupt() {
         v.regs.rbx = data_gva;
     }
 
-    // The guest halts.
-    vcpu.run().expect("run");
+    // The guest halts, and parks with nothing to deliver.
+    assert!(vcpu.run().is_err(), "parked vCPU reports EAGAIN");
     assert!(vcpu.is_halted());
 
-    // A device raises an interrupt. That is what un-parks the vCPU.
+    // A device raises an interrupt. That is what un-parks the vCPU. The guest
+    // runs on and parks again on its second `hlt`, so this too ends in EAGAIN --
+    // the store below is what proves it got there.
     vcpu.irq_line().raise(0x30);
-    vcpu.run().expect("run");
+    let _ = vcpu.run();
 
     // The store is the proof: the guest could only reach it by waking, taking
     // the interrupt, returning from its handler and running past the first hlt.

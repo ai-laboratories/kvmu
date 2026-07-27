@@ -84,6 +84,7 @@ static __always_inline void arch_local_irq_enable(void)
  *
  *   flag     1 = the guest is willing to take interrupts
  *   pending  1 = kvmu is holding one it could not deliver
+ *   cpl      the ring the guest believes it is in: 0 or 3
  *
  * `pending` is what keeps the fast path free of exits: re-enabling interrupts
  * is a plain store, which gives kvmu no chance to hand over what it held off,
@@ -96,6 +97,7 @@ static __always_inline void arch_local_irq_enable(void)
 struct kvmu_pv_irq {
 	unsigned long flag;
 	unsigned long pending;
+	unsigned long cpl;
 };
 extern struct kvmu_pv_irq kvmu_pv_irq;
 extern bool kvmu_pv_irq_on;
@@ -153,7 +155,7 @@ patch("arch/x86/kernel/head64.c", [
  * The guest-visible interrupt flag kvmu and this kernel share. See
  * <asm/irqflags.h>. Placed in .data so clear_bss() cannot reach it.
  */
-struct kvmu_pv_irq kvmu_pv_irq __section(".data") = { 0, 0 };
+struct kvmu_pv_irq kvmu_pv_irq __section(".data") = { 0, 0, 0 };
 bool kvmu_pv_irq_on __section(".data") = false;
 
 /*
@@ -176,6 +178,7 @@ static void __init kvmu_pv_irq_init(void)
 	/* Interrupts are off this early; say so before kvmu starts reading. */
 	kvmu_pv_irq.flag = 0;
 	kvmu_pv_irq.pending = 0;
+	kvmu_pv_irq.cpl = 0;
 	pa = __pa_symbol(&kvmu_pv_irq);
 	asm volatile("wrmsr"
 		     : : "c"(0x4b564d20U), "a"((unsigned int)pa),
@@ -198,6 +201,43 @@ asmlinkage __visible void __init x86_64_start_kernel(char * real_mode_data)
 	 */
 	kvmu_pv_irq_init();
 """),
+])
+
+# --- 3. Publish the ring the guest is in -----------------------------------
+#
+# kvmu cannot see this transition for itself. The guest returns to userspace
+# with an `iretq` whose target CS has RPL 3, and that does **not** fault: kvmu
+# already runs the guest in host ring 3, so it is a same-privilege return and
+# executes natively. (Kernel-to-kernel `iret` does trap, because returning to
+# RPL 0 is illegal at CPL 3 -- only the userspace direction is invisible.)
+#
+# So the guest says so itself, at the two hooks Linux already calls on every
+# kernel/user boundary. Both are __always_inline and cost one store.
+patch("arch/x86/include/asm/entry-common.h", [
+    ("publish CPL on exit to user mode",
+     """static __always_inline void arch_exit_to_user_mode(void)
+{
+	mds_user_clear_cpu_buffers();
+}""",
+     """static __always_inline void arch_exit_to_user_mode(void)
+{
+	mds_user_clear_cpu_buffers();
+	/* kvmu: the `iretq` after this is invisible to the monitor. */
+	if (kvmu_pv_irq_on)
+		kvmu_pv_irq_word(cpl) = 3;
+}"""),
+    ("publish CPL on entry from user mode",
+     """static __always_inline void arch_enter_from_user_mode(struct pt_regs *regs)
+{""",
+     """static __always_inline void arch_enter_from_user_mode(struct pt_regs *regs)
+{
+	/* kvmu: back in the kernel. Paired with arch_exit_to_user_mode(). */
+	if (kvmu_pv_irq_on)
+		kvmu_pv_irq_word(cpl) = 0;
+"""),
+    ("irqflags for the shared word",
+     "#include <asm/nospec-branch.h>",
+     "#include <asm/nospec-branch.h>\n#include <asm/irqflags.h>"),
 ])
 
 for a in applied:

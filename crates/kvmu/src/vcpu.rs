@@ -92,6 +92,151 @@ const MSR_FS_BASE: u32 = 0xc000_0100;
 const MSR_GS_BASE: u32 = 0xc000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 const MSR_EFER: u32 = 0xc000_0080;
+const MSR_STAR: u32 = 0xc000_0081;
+const MSR_LSTAR: u32 = 0xc000_0082;
+const MSR_SFMASK: u32 = 0xc000_0084;
+
+/// Syscall User Dispatch. This is what stops a guest-userspace `syscall` from
+/// executing against the **host** kernel.
+///
+/// The selector is a single byte the kernel reads at every syscall entry: BLOCK
+/// makes the syscall raise `SIGSYS` instead of running. We hold it at BLOCK only
+/// while guest ring-3 code is executing, and the trap handler drops it back to
+/// ALLOW as its very first action so that our own libc calls work.
+const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
+const PR_SYS_DISPATCH_ON: libc::c_ulong = 1;
+const SUD_ALLOW: u8 = 0;
+const SUD_BLOCK: u8 = 1;
+
+static SUD_SELECTOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SUD_ALLOW);
+
+/// The kernel's `struct sigaction`, which -- unlike glibc's -- carries the
+/// restorer. We read it back rather than installing our own so that the SUD
+/// exempt range can cover the trampoline libc actually uses.
+#[repr(C)]
+#[derive(Default)]
+struct KernelSigaction {
+    handler: usize,
+    flags: u64,
+    restorer: usize,
+    mask: u64,
+}
+
+/// Turn on Syscall User Dispatch for this thread.
+///
+/// The exempt range is the page holding the signal restorer. Returning from the
+/// trap handler runs `rt_sigreturn`, which is itself a syscall -- and we resume
+/// the guest *through* that return with the selector already set back to BLOCK,
+/// so without the exemption every resume would recurse straight into `SIGSYS`.
+fn enable_sud() -> bool {
+    let mut old = KernelSigaction::default();
+    // SAFETY: rt_sigaction with a null `new` only reads the current disposition.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigaction,
+            libc::SIGSEGV,
+            std::ptr::null::<KernelSigaction>(),
+            &mut old as *mut KernelSigaction,
+            8usize,
+        )
+    };
+    let (offset, len) = if r == 0 && old.restorer != 0 {
+        (old.restorer & !0xfff, 0x1000usize)
+    } else {
+        (0, 0)
+    };
+    SUD_SELECTOR.store(SUD_ALLOW, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: prctl with a selector that outlives the thread (it is a static).
+    let ok = unsafe {
+        libc::prctl(
+            PR_SET_SYSCALL_USER_DISPATCH,
+            PR_SYS_DISPATCH_ON,
+            offset,
+            len,
+            &SUD_SELECTOR as *const _ as usize,
+        )
+    } == 0;
+    if debug_enabled() {
+        eprintln!(
+            "kvmu: SUD enable={ok} restorer={:#x} exempt=[{offset:#x},+{len:#x})",
+            old.restorer
+        );
+    }
+    ok
+}
+
+/// Write a diagnostic straight to fd 2 with no allocation and no locks.
+///
+/// `eprintln!` formats through the Rust heap and takes a lock, which already
+/// killed this process once from inside a signal handler (§9). A *nested* trap
+/// is exactly the case where that matters, so this path may not use it.
+fn raw_trace(tag: &[u8], vals: &[(&[u8], u64)]) {
+    fn push(buf: &mut [u8; 256], n: &mut usize, s: &[u8]) {
+        for &b in s {
+            if *n < buf.len() {
+                buf[*n] = b;
+                *n += 1;
+            }
+        }
+    }
+    let mut buf = [0u8; 256];
+    let mut n = 0usize;
+    push(&mut buf, &mut n, b"kvmu: ");
+    push(&mut buf, &mut n, tag);
+    for (k, v) in vals {
+        push(&mut buf, &mut n, b" ");
+        push(&mut buf, &mut n, k);
+        push(&mut buf, &mut n, b"=0x");
+        let mut hex = [0u8; 16];
+        let mut i = 16usize;
+        let mut x = *v;
+        loop {
+            i -= 1;
+            hex[i] = b"0123456789abcdef"[(x & 0xf) as usize];
+            x >>= 4;
+            if x == 0 {
+                break;
+            }
+        }
+        push(&mut buf, &mut n, &hex[i..]);
+    }
+    push(&mut buf, &mut n, b"\n");
+    // SAFETY: write(2) on fd 2 from a buffer we own. Async-signal-safe.
+    unsafe { libc::write(2, buf.as_ptr() as *const libc::c_void, n) };
+}
+
+/// True while a trap handler is on this thread's stack, so a *second* trap
+/// taken while servicing the first can be recognised and reported.
+static IN_HANDLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is `KVMU_DEBUG` set?
+///
+/// A plain atomic read with **no lazy initialisation**, because every caller is
+/// on the fault path and therefore inside the signal handler. `std::env::var_os`
+/// takes a lock and allocates, and the Rust heap is not signal-handler safe
+/// (§9) -- doing it lazily here crashed the process inside `memmove`. The flag
+/// is published once from `Vcpu::run()`, in host context; until then it reads
+/// false, which only costs diagnostics.
+static DEBUG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn debug_enabled() -> bool {
+    DEBUG_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Publish the debug flag. Host context only.
+fn init_debug_flag() {
+    DEBUG_ON.store(
+        std::env::var_os("KVMU_DEBUG").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn sud_set(v: u8) {
+    SUD_SELECTOR.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
 
 /// CPUID leaf a guest probes to discover it is running on kvmu. Chosen well
 /// clear of the leaves Firecracker synthesises (0x40000000-0x40000001) so this
@@ -182,6 +327,11 @@ core::arch::global_asm!(
     ".globl kvmu_signal_trampoline",
     ".hidden kvmu_signal_trampoline",
     "kvmu_signal_trampoline:",
+    // Re-allow syscalls *first*, before the arch_prctl below. Under SUD the
+    // selector is still BLOCK on entry, so that syscall would trap straight
+    // back into this trampoline and recurse until the process dies. It is a
+    // plain byte store, so it needs no syscall of its own.
+    "movb $0, {sud}(%rip)",
     "pushq %rdi",                          // sig
     "pushq %rsi",                          // siginfo
     "pushq %rdx",                          // ucontext
@@ -199,6 +349,7 @@ core::arch::global_asm!(
     "popq %rdi",
     "jmp {handler}",                       // tail call, frame untouched
     handler = sym on_signal,
+    sud = sym SUD_SELECTOR,
     options(att_syntax)
 );
 
@@ -308,6 +459,8 @@ pub enum InjectError {
     IstUnsupported(u8),
     #[error("guest linear address {0:#x} is not mapped")]
     Unmapped(u64),
+    #[error("an interrupt in guest ring 3 needs RSP0, but no TSS has been loaded")]
+    NoTss,
 }
 
 /// Which in-kernel device an MMIO access landed on.
@@ -385,6 +538,11 @@ macro_rules! greg_map {
             /// Push the register file into a `ucontext` so `sigreturn` applies it.
             fn store_to(&self, uc: &mut libc::ucontext_t) {
                 $( uc.uc_mcontext.gregs[libc::$reg as usize] = self.$field as libc::greg_t; )*
+                // RFLAGS.AC must never reach the CPU. The host runs with
+                // CR0.AM set, so a real AC enables alignment checking for
+                // everything that runs next -- guest code *and* this handler on
+                // its way out. Guest AC lives in `Sregs::ac` instead.
+                uc.uc_mcontext.gregs[libc::REG_EFL as usize] &= !(1 << 18);
             }
         }
     };
@@ -447,6 +605,36 @@ pub struct Sregs {
     pub xcr0: u64,
     pub gdt_base: u64,
     pub gdt_limit: u16,
+    /// Guest CPL: 0 for the guest kernel, 3 for guest userspace. Both execute in
+    /// *host* ring 3, so this is the only record of which one is running -- the
+    /// shadow MMU's user/supervisor decision and the interrupt stack switch both
+    /// depend on it.
+    pub cpl: u8,
+    /// Which half of the GS pair is live: false while the guest kernel's own
+    /// GS is loaded, true once it has swapped to the user one.
+    ///
+    /// This is the *instant* of the ring change. The guest publishes its ring
+    /// from C (`arch_exit_to_user_mode`), but several instructions of
+    /// `entry_64.S` still run afterwards and touch per-CPU data through `%gs` --
+    /// so believing the C hook alone makes those kernel accesses look like user
+    /// accesses, and the shadow MMU rejects them against a supervisor page.
+    /// `swapgs` is the last thing before `iretq`, and it is privileged, so it
+    /// traps: combining the two gives both the intent and the exact moment.
+    pub user_gs: bool,
+    /// Guest `RFLAGS.AC`, kept **virtual**.
+    ///
+    /// It must never reach the real EFLAGS: the host runs with `CR0.AM` set, so
+    /// a real AC turns on x86 alignment checking for everything that executes
+    /// afterwards -- including kvmu's own signal handler, whose optimised Rust
+    /// does misaligned stack stores. Setting it for real produced
+    /// `SIGBUS`/`BUS_ADRALN` the moment the guest ran its first
+    /// `stac`-bracketed `clear_user()`, which is `padzero()` zeroing the BSS of
+    /// `/init`. Its only real consumer is the SMAP override in the walk.
+    pub ac: bool,
+    /// Task register and the base of the TSS it selects. `tr_base + 4` is RSP0,
+    /// the stack the CPU switches to when an interrupt arrives in ring 3.
+    pub tr: u16,
+    pub tr_base: u64,
     pub idt_base: u64,
     pub idt_limit: u16,
     /// Guest segment bases.
@@ -652,6 +840,8 @@ pub struct Vcpu {
     /// A decoded MMIO load awaiting its value from the VMM.
     pending_mmio_read: Option<crate::decode::MemAccess>,
     cpuid_faulting: bool,
+    /// Syscall User Dispatch has been armed on the running thread.
+    sud_enabled: bool,
     /// Guest-physical address of the paravirt IF word the guest published via
     /// [`MSR_KVMU_PV_IRQ`], if it has. Layout at that address:
     ///
@@ -699,6 +889,7 @@ impl Vcpu {
             pending_io_in: None,
             pending_mmio_read: None,
             cpuid_faulting: false,
+            sud_enabled: false,
             pv_irq_gpa: None,
         });
         v.install_signal_handlers();
@@ -835,6 +1026,18 @@ impl Vcpu {
         // created this vCPU, and the alternate signal stack is per-thread.
         Self::ensure_alt_stack();
 
+        // So is Syscall User Dispatch, and for the same reason as CPUID
+        // faulting: arming it where the vCPU was *constructed* would leave the
+        // thread that actually runs the guest without it, and then a guest
+        // userspace `syscall` executes against the host kernel -- silently,
+        // because nothing traps.
+        if !self.sud_enabled {
+            self.sud_enabled = enable_sud();
+        }
+        // Publish the debug flag here, in host context: the fault path reads it
+        // from inside the signal handler, where `var_os` is not safe.
+        init_debug_flag();
+
         let me: *mut Vcpu = self;
         CURRENT.with(|c| c.set(me));
 
@@ -869,6 +1072,8 @@ impl Vcpu {
             }
 
             // "vmenter": restore the complete guest register file and run.
+            IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.arm_sud();
             kvmu_guest_enter(&self.regs);
         }
     }
@@ -887,7 +1092,7 @@ impl Vcpu {
     /// # Safety
     /// `uc` must be the live `ucontext` of the signal currently being handled.
     unsafe fn exit_to_host(&mut self, uc: *mut libc::ucontext_t, exit: Exit) {
-        if std::env::var_os("KVMU_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!("kvmu: EXIT {exit:?} (guest rip={:#x})", self.regs.rip);
         }
         self.pending_exit = Some(exit);
@@ -945,15 +1150,16 @@ impl Vcpu {
         let err = (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64;
         let acc = crate::mmu::Access {
             write: err & 0x2 != 0,
-            // Guest CPL. Guest userspace is distinguished by Syscall User
-            // Dispatch and (later) PKU; until then everything is supervisor.
-            user: false,
+            // Guest CPL, tracked across iret/sysret/syscall and interrupt
+            // delivery. This is what makes user pages reachable from guest
+            // userspace, and SMEP/SMAP meaningful for the guest kernel.
+            user: self.cpl() == 3,
             fetch: err & 0x10 != 0,
         };
 
         // RFLAGS.AC suspends SMAP for this access. mmu::translate deliberately
         // leaves that override to its caller, which is here.
-        let cr4 = if self.regs.rflags & RFLAGS_AC != 0 {
+        let cr4 = if self.sregs.ac {
             self.sregs.cr4 & !CR4_SMAP
         } else {
             self.sregs.cr4
@@ -968,7 +1174,7 @@ impl Vcpu {
             acc,
         );
 
-        if std::env::var_os("KVMU_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!(
                 "kvmu: fault addr={addr:#x} acc={acc:?} cr0={:#x} cr3={:#x} cr4={:#x} \
                  efer={:#x} rip={:#x} slots={} walk={w:?}",
@@ -1009,7 +1215,7 @@ impl Vcpu {
                         return FaultOutcome::Filled;
                     }
                     Err(e) => {
-                        if std::env::var_os("KVMU_DEBUG").is_some() {
+                        if debug_enabled() {
                             eprintln!("kvmu: fill({addr:#x}) failed: {e}");
                         }
                     }
@@ -1111,7 +1317,7 @@ impl Vcpu {
         vector: u8,
         error_code: Option<u32>,
     ) -> Result<(), InjectError> {
-        if std::env::var_os("KVMU_DEBUG").is_some() {
+        if debug_enabled() {
             eprintln!(
                 "kvmu: INJECT vector={vector} err={error_code:?} at rip={:#x} cr2={:#x}",
                 self.regs.rip, self.sregs.cr2
@@ -1249,6 +1455,38 @@ impl Vcpu {
         }
     }
 
+    /// The ring the guest is in.
+    ///
+    /// Read from the paravirt word when the guest has published one, because
+    /// the transition into ring 3 **cannot be observed from outside**: the guest
+    /// gets there with an `iretq` whose target CS has RPL 3, and that does not
+    /// fault when the host CPL is already 3. `sregs.cpl` is the fallback for a
+    /// guest that never does the handshake, and is kept in step for transitions
+    /// kvmu performs itself.
+    pub fn cpl(&self) -> u8 {
+        match self.pv_irq_gpa {
+            // Ring 3 requires *both*: the guest kernel has declared it is on its
+            // way out, and it has actually swapped to the user GS. Between those
+            // two it is still running kernel code on the kernel stack.
+            Some(gpa) => match self.mem.read_int(gpa + 16, 8) {
+                Ok(v) if v == 3 && self.sregs.user_gs => 3,
+                Ok(_) => 0,
+                Err(_) => self.sregs.cpl,
+            },
+            None => self.sregs.cpl,
+        }
+    }
+
+    /// Record a ring change kvmu performs itself -- interrupt delivery out of
+    /// ring 3, or a reflected `syscall`. The guest publishes the other
+    /// direction from its own entry/exit hooks.
+    fn set_cpl(&mut self, v: u8) {
+        self.sregs.cpl = v;
+        if let Some(gpa) = self.pv_irq_gpa {
+            let _ = self.mem.write_int(gpa + 16, 8, v as u64);
+        }
+    }
+
     /// Set the guest's interrupt flag on both sides.
     pub fn set_irq_enabled(&mut self, on: bool) {
         self.sregs.interrupts_enabled = on;
@@ -1326,19 +1564,56 @@ impl Vcpu {
         let offset =
             (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | ((hi & 0xffff_ffff) << 32);
 
-        // The guest's virtual IF is never in the real RFLAGS (which belongs to
-        // the host), so splice it in for the value the handler sees.
-        let pushed_rflags =
-            (self.regs.rflags & !RFLAGS_IF) | if self.irq_enabled() { RFLAGS_IF } else { 0 };
+        // Neither of the guest's virtual flags is ever in the real RFLAGS, so
+        // both have to be spliced into the value the handler sees.
+        //
+        // AC matters as much as IF here, and for a reason that is easy to miss:
+        // Linux's own #PF handler treats "SMAP enabled, supervisor access, and
+        // RFLAGS.AC clear" as a SMAP violation and oopses *without even looking
+        // for an exception-table entry*. A `clear_user()` fault delivered with
+        // AC clear therefore kills the guest instead of being fixed up -- which
+        // is precisely how `padzero()` died while loading `/init`.
+        let pushed_rflags = (self.regs.rflags & !(RFLAGS_IF | RFLAGS_AC))
+            | if self.irq_enabled() { RFLAGS_IF } else { 0 }
+            | if self.sregs.ac { RFLAGS_AC } else { 0 };
 
         // Hardware aligns RSP to 16 bytes before pushing an interrupt frame.
+        // Coming from ring 3 it *also* switches stacks first, to RSP0 from the
+        // TSS -- the guest kernel's entry code assumes it is already on the
+        // kernel stack and would scribble over the user stack otherwise.
         let old_rsp = self.regs.rsp;
-        let mut rsp = old_rsp & !0xf;
+        let old_ss = self.sregs.ss;
+        let from_user = self.cpl() == 3;
+        if from_user {
+            if self.sregs.tr_base == 0 {
+                return Err(InjectError::NoTss);
+            }
+            // Enter ring 0 *before* touching the TSS or pushing the frame.
+            // Hardware switches privilege first, so every one of those accesses
+            // is a supervisor access -- and the TSS and the kernel stack are
+            // both supervisor-only pages. Doing it afterwards meant the pushes
+            // were checked as *user* accesses and the injection failed with a
+            // permission violation on the entry stack.
+            self.set_cpl(0);
+            self.sregs.ss = 0;
+        }
+        let mut rsp = if from_user {
+            let rsp0 = self.read_linear(self.sregs.tr_base + 4, 8);
+            if debug_enabled() {
+                eprintln!(
+                    "kvmu: RING3 vector={vector} tr_base={:#x} rsp0={rsp0:x?} user_rsp={old_rsp:#x} rip={:#x}",
+                    self.sregs.tr_base, self.regs.rip
+                );
+            }
+            rsp0? & !0xf
+        } else {
+            old_rsp & !0xf
+        };
         let mut push = |v: u64, me: &Self| -> Result<(), InjectError> {
             rsp -= 8;
             me.write_linear(rsp, 8, v)
         };
-        push(self.sregs.ss as u64, self)?;
+        push(old_ss as u64, self)?;
         push(old_rsp, self)?;
         push(pushed_rflags, self)?;
         push(self.sregs.cs as u64, self)?;
@@ -1350,6 +1625,7 @@ impl Vcpu {
         self.regs.rsp = rsp;
         self.regs.rip = offset;
         self.sregs.cs = (lo >> 16) as u16;
+
         // TF/RF/NT are cleared on delivery; an interrupt gate (type 0xE) also
         // masks interrupts, a trap gate (0xF) does not.
         self.regs.rflags &= !(RFLAGS_TF | RFLAGS_RF | RFLAGS_NT);
@@ -1396,6 +1672,18 @@ impl Vcpu {
         self.regs.rsp = new_rsp;
         self.sregs.cs = cs as u16;
         self.sregs.ss = ss as u16;
+        // AC is virtual, so restore it from the frame the same way IF is.
+        self.sregs.ac = rflags & RFLAGS_AC != 0;
+        // The selector's RPL is what says which ring we are returning to; this
+        // is the guest kernel's normal route back out to userspace.
+        let new_cpl = (cs & 3) as u8;
+        if new_cpl != self.sregs.cpl && debug_enabled() {
+            eprintln!(
+                "kvmu: IRET cpl {} -> {new_cpl} rip={rip:#x} rsp={new_rsp:#x} cs={cs:#x} ss={ss:#x}",
+                self.sregs.cpl
+            );
+        }
+        self.sregs.cpl = new_cpl;
         self.set_irq_enabled(rflags & RFLAGS_IF != 0);
         // Only the flags ring 3 may actually set are restored into the real
         // RFLAGS the guest runs with; IF and IOPL are the host's.
@@ -1604,8 +1892,33 @@ impl Vcpu {
             // Syscall User Dispatch: RIP is already past the `syscall`, since the
             // instruction itself advances it (return address lands in RCX). This
             // is a trap, not a fault -- do not rewind or skip.
-            let nr = sigsys_syscall_nr(info) as u64;
-            self.exit_to_host(uc, Exit::Syscall { nr });
+            let lstar = self.msrs.get(&MSR_LSTAR).copied().unwrap_or(0);
+            if lstar == 0 {
+                // No guest syscall entry point yet: there is nothing to reflect
+                // into, so tell the VMM rather than inventing a destination.
+                let nr = sigsys_syscall_nr(info) as u64;
+                self.exit_to_host(uc, Exit::Syscall { nr });
+                return;
+            }
+            // Exactly what `syscall` does in hardware.
+            let star = self.msrs.get(&MSR_STAR).copied().unwrap_or(0);
+            let fmask = self.msrs.get(&MSR_SFMASK).copied().unwrap_or(0);
+            self.regs.rcx = self.regs.rip;
+            self.regs.r11 = self.regs.rflags
+                | if self.irq_enabled() { RFLAGS_IF } else { 0 };
+            self.regs.rip = lstar;
+            self.regs.rflags = (self.regs.rflags & !fmask) | 0x2;
+            // IF is virtual, so SFMASK's IF bit has to be applied by hand.
+            if fmask & RFLAGS_IF != 0 {
+                self.set_irq_enabled(false);
+            }
+            // CS/SS come from STAR[47:32]; `syscall` does not switch stacks --
+            // the guest kernel does that itself with swapgs.
+            let sel = ((star >> 32) & 0xffff) as u16;
+            self.sregs.cs = sel & !3;
+            self.sregs.ss = (sel & !3).wrapping_add(8);
+            self.set_cpl(0);
+            self.regs.store_to(&mut *uc);
             return;
         }
 
@@ -1770,7 +2083,7 @@ impl Vcpu {
                 } else {
                     self.lookup_cpuid(f, i)
                 };
-                if std::env::var_os("KVMU_DEBUG").is_some() {
+                if debug_enabled() {
                     eprintln!(
                         "kvmu: CPUID {f:#x}/{i} -> eax={:#x} ebx={:#x} ecx={:#x} edx={:#x}",
                         e.eax, e.ebx, e.ecx, e.edx
@@ -1811,11 +2124,46 @@ impl Vcpu {
             // make copy_from_user() fault. Both #UD at CPL > 0, so they arrive
             // here rather than executing.
             Insn::Stac => {
-                self.regs.rflags |= RFLAGS_AC;
+                self.sregs.ac = true;
                 self.resume(uc, next);
             }
             Insn::Clac => {
-                self.regs.rflags &= !RFLAGS_AC;
+                self.sregs.ac = false;
+                self.resume(uc, next);
+            }
+            // Returning to guest userspace. RIP and RFLAGS come back from the
+            // registers `syscall` stashed them in.
+            Insn::Sysret => {
+                let star = self.msrs.get(&MSR_STAR).copied().unwrap_or(0);
+                let sysret_cs = ((star >> 48) & 0xffff) as u16;
+                self.regs.rip = self.regs.rcx;
+                self.regs.rflags = (self.regs.r11 & RFLAGS_GUEST_SETTABLE) | 0x2;
+                self.set_irq_enabled(self.regs.r11 & RFLAGS_IF != 0);
+                self.sregs.cs = sysret_cs.wrapping_add(16) | 3;
+                self.sregs.ss = sysret_cs.wrapping_add(8) | 3;
+                self.set_cpl(3);
+                self.regs.store_to(&mut *uc);
+            }
+            // Loading the task register. We only want the TSS base out of it:
+            // RSP0 lives at offset 4 and is the stack an interrupt taken in
+            // guest ring 3 switches to.
+            Insn::LtrReg(r) => {
+                let sel = self.regs.get(r) & 0xffff;
+                let d = self.sregs.gdt_base + (sel & !0x7);
+                if let (Ok(lo), Ok(hi)) = (self.read_linear(d, 8), self.read_linear(d + 8, 8)) {
+                    self.sregs.tr_base = ((lo >> 16) & 0x00ff_ffff)
+                        | (((lo >> 56) & 0xff) << 24)
+                        | ((hi & 0xffff_ffff) << 32);
+                    if debug_enabled() {
+                        eprintln!(
+                            "kvmu: LTR sel={sel:#x} gdt={:#x} desc={lo:#018x}/{hi:#018x} tr_base={:#x}",
+                            self.sregs.gdt_base, self.sregs.tr_base
+                        );
+                    }
+                } else if debug_enabled() {
+                    eprintln!("kvmu: LTR sel={sel:#x} gdt={:#x} DESCRIPTOR UNREADABLE", self.sregs.gdt_base);
+                }
+                self.sregs.tr = sel as u16;
                 self.resume(uc, next);
             }
             Insn::Cli => {
@@ -1880,6 +2228,11 @@ impl Vcpu {
                 // guest code that expects %gs to have changed.
                 std::mem::swap(&mut self.sregs.gs_base, &mut self.sregs.kernel_gs_base);
                 Self::set_host_gs_base(self.sregs.gs_base);
+                self.sregs.user_gs = !self.sregs.user_gs;
+                // `swapgs` alone is *not* a reliable CPL signal -- one unpaired
+                // swapgs inverts the sense for good, which was tried and
+                // reverted. It is reliable as the *timing* half of the answer,
+                // with the guest's published ring as the authoritative half.
                 self.resume(uc, next);
             }
             // Loading a descriptor-table register. The guest's IDT in
@@ -1948,7 +2301,7 @@ impl Vcpu {
                 Ok(()) => self.regs.store_to(&mut *uc),
                 Err(_) => self.exit_to_host(uc, Exit::Shutdown),
             },
-            Insn::Sysret | Insn::NotPrivileged => {
+            Insn::NotPrivileged => {
                 self.exit_to_host(uc, Exit::UnknownInstruction { rip, bytes });
             }
         }
@@ -1961,6 +2314,23 @@ impl Vcpu {
     unsafe fn resume(&mut self, uc: *mut libc::ucontext_t, next: u64) {
         self.regs.rip = next;
         self.regs.store_to(&mut *uc);
+    }
+
+    /// Arm syscall interception iff guest *userspace* is about to run.
+    ///
+    /// This gate is only trustworthy because `cpl` is derived from `swapgs`
+    /// (see `Insn::Swapgs`). It cannot be derived from the return to userspace
+    /// itself: the guest gets there with an `iretq` whose target CS has RPL 3,
+    /// and **that does not fault** -- host CPL is already 3, so it is a
+    /// same-privilege return and executes natively. The same shape of problem as
+    /// `pushfq`: an instruction we assumed we would intercept is legal at CPL 3.
+    ///
+    /// Blocking unconditionally would be simpler and is tempting, since the
+    /// guest kernel never executes `syscall`. It is not currently safe: host
+    /// code still runs on this thread between the handler and the guest, and
+    /// trapping *its* syscalls kills the process outright.
+    fn arm_sud(&self) {
+        sud_set(if self.cpl() == 3 { SUD_BLOCK } else { SUD_ALLOW });
     }
 
     fn resolve_port(&self, p: Port) -> u16 {
@@ -2193,7 +2563,47 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
 /// # Safety
 /// Installed via `sigaction`; the kernel guarantees the argument shapes.
 extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void) {
+    // First, before anything that could make a syscall. Under SUD the selector
+    // is still BLOCK on entry, so any libc call from here -- including the ones
+    // inside the shadow-fill path -- would recurse straight back into SIGSYS.
+    sud_set(SUD_ALLOW);
     let uc = ucp as *mut libc::ucontext_t;
+
+    // A trap taken while another is being serviced. The shadow-fill path is
+    // designed to survive this, so it is not automatically a bug -- but it is
+    // where the boot currently dies, so say exactly what arrived.
+    if IN_HANDLER.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: reading the context and siginfo the kernel just handed us.
+        unsafe {
+            raw_trace(
+                b"NESTED",
+                &[
+                    (b"sig", sig as u64),
+                    (b"rip", (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64),
+                    (b"addr", (*info).si_addr() as u64),
+                    (b"err", (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64),
+                    (b"code", (*info).si_code as u64),
+                ],
+            );
+        }
+    }
+
+    if sig == libc::SIGBUS {
+        // Unconditional and allocation-free: this is the signal the boot dies
+        // on, and it has to be reported before anything else can go wrong.
+        // SAFETY: reading the context and siginfo the kernel just handed us.
+        unsafe {
+            raw_trace(
+                b"SIGBUS",
+                &[
+                    (b"rip", (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64),
+                    (b"addr", (*info).si_addr() as u64),
+                    (b"err", (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64),
+                    (b"code", (*info).si_code as u64),
+                ],
+            );
+        }
+    }
     let vcpu = CURRENT.with(|c| c.get());
 
     // A trap with no vCPU running, or from code that is neither the guest nor
@@ -2215,6 +2625,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
         // IrqLine and gets delivered at the next entry, which is one of the
         // four architectural delivery points.
         if vcpu.is_null() {
+            IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         // SAFETY: CURRENT is non-null only while `run()` owns this vCPU.
@@ -2224,6 +2635,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
         let in_guest_code =
             v.arena.contains(rip) || v.shadow.as_ref().is_some_and(|s| s.contains(rip));
         if !in_guest_code {
+            IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
     }
@@ -2250,7 +2662,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
             || (in_entry_trampoline(rip) && in_shadow(addr))
     };
 
-    if !in_guest && std::env::var_os("KVMU_DEBUG").is_some() {
+    if !in_guest && debug_enabled() {
         // SAFETY: reading the trapped context for diagnostics only.
         unsafe {
             eprintln!(
@@ -2268,13 +2680,34 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = libc::SIG_DFL;
             libc::sigaction(sig, &sa, std::ptr::null_mut());
+            raw_trace(
+                b"DECLINED",
+                &[
+                    (b"sig", sig as u64),
+                    (b"rip", (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64),
+                    (b"addr", (*info).si_addr() as u64),
+                ],
+            );
         }
+        IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
         return;
     }
 
     // SAFETY: `vcpu` is non-null and points at the boxed Vcpu owned by `run()`
     // on this thread, which is blocked in the guest and cannot be aliased.
     unsafe { (*vcpu).on_trap(sig, info, uc) };
+
+    // Re-arm syscall interception at the *single* point where control goes back
+    // to the guest, and only then. Doing it inside `resume()` was too early:
+    // the handler still runs host code afterwards -- debug output, exit
+    // bookkeeping -- and those are syscalls, which promptly trapped as SIGSYS.
+    // A pending exit means we are returning to the VMM instead, which needs the
+    // selector left open.
+    // SAFETY: same aliasing argument as the call above.
+    IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
+    if unsafe { (*vcpu).pending_exit.is_none() } {
+        unsafe { (*vcpu).arm_sud() };
+    }
 }
 
 #[cfg(test)]

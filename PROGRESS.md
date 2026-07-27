@@ -5,7 +5,7 @@ works, what is a proven dead end, exactly where we are stuck, and what to do
 next. A new session should be able to read this file and resume without
 re-deriving anything.
 
-Last updated: 2026-07-27 (**unmodified Firecracker now runs on kvmu** and boots the guest into kernel C code)
+Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. The boot now stops inside `kernel_execve()` loading `/init`: a nested fault while servicing `padzero()`'s `clear_user()`.)
 
 ---
 
@@ -590,27 +590,252 @@ Code: ... e8 8d 82 8d 00 85 c0 0f 84 a9 fe ff ff <0f> 0b 48 c7 05 ...
 That is what made the `__text_poke` bug above findable, so it paid for itself
 immediately.
 
-### Where the Firecracker boot stops now — the jump to userspace
+### An idle vCPU must not produce an exit *at all*
 
-**The guest kernel now boots to completion.** 210 distinct kernel log lines,
-against 27 at the start of this session:
+The guest reached `default_idle` and halted — a completely normal boot doing
+exactly what it should — and Firecracker killed the VM. `VcpuFd::run()` parked
+the vCPU (correctly) and then returned `VcpuExit::Unknown`, and Firecracker's
+exit match has no arm for it:
+
+```rust
+// firecracker src/vmm/src/vstate/vcpu.rs
+Err(ref err) => match err.errno() {
+    libc::EAGAIN => Ok(VcpuEmulation::Handled),   // <- the escape hatch
+    ...
+// and every unmatched VcpuExit variant:
+//   "Unexpected kvm exit received: Unknown"  -> fatal
+```
+
+Real KVM blocks *inside* `KVM_RUN` for an idle vCPU and never hands the VMM an
+exit for one. There is no exit variant that is safe to return here — `Hlt` and
+`Unknown` are equally fatal. The honest answer is **`EAGAIN`**, which Firecracker
+already maps to "handled, call me again", and which is what a VMM sees when
+`KVM_RUN` is interrupted with nothing to report. `run()` now sleeps 200µs and
+returns that. The three tests that encoded the old contract were updated to
+assert the new one.
+
+This is worth remembering as a category: *the facade can be wrong by returning a
+value that is merely unhandled rather than incorrect.*
+
+### **The guest kernel boots to completion and runs `/init`**
 
 ```
-[    0.314366] Freeing initrd memory: 3612K
-[    0.378595] sched_clock: Marking stable (339271321, 35324344)->(2534293151, -2159697486)
-[    0.399408] Loading compiled-in X.509 certificates
-[    0.401733] zswap: loaded using pool lzo/zbud
-[    0.436998] Freeing unused kernel image (initmem) memory: 1564K
-Error: RunWithoutApiError(Shutdown(GenericError))
+[    0.349985] Freeing unused kernel image (initmem) memory: 1564K
+[    0.365830] Write protecting the kernel read-only data: 16384k
+[    0.376153] Freeing unused kernel image (text/rodata gap) memory: 2044K
+[    0.381134] Freeing unused kernel image (rodata/data gap) memory: 116K
+[    0.383669] Run /init as init process
 ```
 
-Driver init, netlink, IPv6, PF_PACKET, PF_VSOCK, taskstats, X.509, zswap, and the
-initramfs **unpacked**. `Freeing unused kernel image (initmem)` is the last thing
-`kernel_init()` prints before it execs `/init` — so the guest dies on its **first
-entry into userspace**, which is exactly the one piece listed below as built and
-validated but never wired in.
+`mark_readonly()` completed — which is a page-table exercise of its own and only
+works because shadow invalidation now does — and the kernel handed control to
+userspace. This is the last line the kernel prints before `/init` is the running
+program.
 
-Nothing here is mysterious; it is the next scheduled task arriving on time.
+### Guest userspace interception — built
+
+The containment gap is closed: a guest-userspace `syscall` no longer reaches the
+host kernel.
+
+* **Syscall User Dispatch is armed**, per-thread, lazily on the first
+  `Vcpu::run()` — the same trap the CPUID-faulting comment warns about, since
+  arming it where the vCPU is *constructed* leaves the thread that actually runs
+  the guest without it. The selector is held at BLOCK only while guest ring 3
+  executes (`arm_sud()`), and the trap handler drops it to ALLOW as its very
+  first action.
+* **The SUD exempt range is the signal restorer's page.** This is the wrinkle the
+  probe in `scripts/probe-primitives.c` never hit: we resume the guest by
+  *returning from the handler*, and that runs `rt_sigreturn`, which is itself a
+  syscall. With the selector already back at BLOCK, every resume would recurse
+  straight into `SIGSYS`. The restorer address is read back from the kernel with
+  a raw `rt_sigaction` (glibc's `struct sigaction` does not expose it).
+* **`syscall` is reflected into the guest kernel** exactly as hardware does:
+  RCX←RIP, R11←RFLAGS, RIP←LSTAR, RFLAGS masked by SFMASK, CS/SS from STAR, CPL 0.
+  SFMASK's IF bit has to be applied by hand because IF is virtual here.
+* **`sysret` is implemented** (RIP←RCX, RFLAGS←R11, CS/SS from STAR[63:48], CPL 3);
+  it was previously reported as an unknown instruction.
+* **CPL is tracked** across `iret` (from the selector's RPL), `sysret`, `syscall`
+  and interrupt delivery, and the shadow MMU's `user:` now comes from it instead
+  of being hard-coded `false`.
+* **`ltr` is decoded** (register form; Linux never uses the memory form) and the
+  TSS base is read out of the guest's GDT, so `deliver_vector` can do the
+  **ring 3 → ring 0 stack switch** from TSS RSP0. Without it, an interrupt taken
+  in guest userspace would push its frame onto the *user* stack.
+
+### A real signal-safety bug, found via a core dump
+
+The process was dying with `SIGBUS` inside `__memmove_avx_unaligned_erms`, called
+from our own signal handler. `coredumpctl` named the culprit:
+
+```
+#0  __memmove_avx_unaligned_erms (libc.so.6)
+#1  kvmu::vcpu::debug_enabled
+```
+
+Every `KVMU_DEBUG` check was `std::env::var_os(...)`, evaluated **on the fault
+path, inside the signal handler** — and `var_os` takes a lock and allocates.
+That is precisely the §9 gotcha ("`mmap` is signal-handler safe; the Rust heap is
+not"), hiding in the diagnostics rather than in the engine. The flag is now a
+plain `AtomicBool`, published once from `Vcpu::run()` in host context, with **no
+lazy path** — a first attempt that merely *cached* the lookup still crashed,
+because the one-time initialisation could still land in a handler.
+
+### UMIP: `sgdt`/`sidt`/`sldt`/`str`/`smsw` can never be intercepted here
+
+Not visible from inside the process at all — it only shows up in the **host's**
+kernel log:
+
+```
+umip: fc_vcpu 0[405263] ip:410258e1: SGDT instruction cannot be used by applications.
+umip: fc_vcpu 0[405263] ip:410258e1: For now, expensive software emulation returns the result.
+```
+
+The host CPU has UMIP, so those five instructions `#GP` in ring 3 — and the
+**host kernel emulates them in its own `#GP` handler and returns the host's
+values** before any signal reaches us. kvmu's decoder has arms for all five, and
+they are dead code on such a host: the guest silently reads the *host's* GDT/IDT
+limit and base.
+
+The guest RIP above is `native_load_tr_desc()`, which does `native_store_gdt()`
+and compares the result against its own fixmap GDT. Here that is benign — the
+comparison simply fails and it falls through to `ltr` — but it is luck, not
+design. Anything that *uses* the returned descriptor would be reading host state.
+There is no interception fix for this: it must be removed from the guest, which
+is what `kernel/lowhalf.sh` already exists to do.
+
+### CPL is paravirtualised now — the transition cannot be observed otherwise
+
+kvmu assumed it would see the guest enter ring 3 because it intercepts `iret`.
+It does not. **`iretq` to a CS with RPL 3 does not fault**: host CPL is already
+3, so a guest kernel returning to guest userspace is a *same-privilege* return
+and executes natively. (Kernel-to-kernel `iret` *does* trap, because returning
+to RPL 0 is illegal at CPL 3 — only the userspace direction is invisible.) The
+instrumentation was unambiguous: `sregs.cpl` never left 0, so SUD never armed,
+the shadow MMU always filled `user: false`, and the TSS stack switch never ran.
+
+The fix is the same admission the IF fix made, and reuses the same machinery:
+**the guest publishes its ring**. `struct kvmu_pv_irq` gained a third field, and
+`kernel/pvirq.py` now patches the two hooks Linux already calls on every
+kernel/user boundary — `arch_exit_to_user_mode()` and
+`arch_enter_from_user_mode()` in `arch/x86/include/asm/entry-common.h`. Both are
+`__always_inline` and cost one store. kvmu reads it through `Vcpu::cpl()`, and
+writes it for the transitions it performs itself (interrupt delivery out of
+ring 3, reflected `syscall`), so both sides stay in step.
+
+Two approaches were tried first and rejected; both are recorded so they are not
+retried blind:
+
+| approach | why it failed |
+|---|---|
+| **Keep SUD armed for all guest code.** The guest kernel never executes `syscall`, so nothing is lost. | Broke the tests with `SIGSYS: bad system call`. Host code runs on the vCPU thread between the handler and the guest, and trapping *its* syscalls kills the process outright. The offending syscall was never located — SIGSYS then hits `SIG_DFL`, leaving no handler frame. Still the simplest design if someone finds it. |
+| **Derive CPL from `swapgs`**, which *is* privileged, does trap, and which Linux brackets every kernel/user boundary with. | Elegant and wrong. A single unpaired `swapgs` inverts the sense permanently; SUD then arms while host code runs and the process dies on its next syscall. Cost 27 tests. A comment at `Insn::Swapgs` records this. |
+
+A third option — classify by faulting RIP, since guest kernel text
+(`[0x40000000, 0x80000000)`) and guest userspace (`[512GB, 16TB)`) are disjoint —
+was not tried: it bakes the guest's memory layout into kvmu, which is exactly the
+coupling `lowhalf.sh` exists to keep in one place.
+
+**The SUD exempt range is solved and worth keeping.** We resume the guest by
+*returning from the signal handler*, and that runs `rt_sigreturn` — itself a
+syscall — so an armed selector would make every resume recurse into `SIGSYS`.
+The exempt range is the page holding the signal restorer, read back from the
+kernel with a raw `rt_sigaction` (glibc's `struct sigaction` does not expose
+`sa_restorer`). Verified: `SUD enable=true restorer=0x7d3d6ca45330
+exempt=[0x7d3d6ca45000,+0x1000)`. `scripts/probe-primitives.c` never hit this
+because it resumed by advancing RIP rather than re-entering a guest.
+
+### **The `SIGBUS` was self-inflicted: `RFLAGS.AC` must be virtual**
+
+Every crash since `stac`/`clac` were added traced back to one line. `si_code`
+from the core told the story: **`BUS_ADRALN`**, an *alignment-check* fault, not a
+memory error.
+
+The `stac` emulation did `self.regs.rflags |= RFLAGS_AC`, and `resume()` writes
+the register file straight into the `ucontext`. The host runs with `CR0.AM` set,
+so a real `RFLAGS.AC` turns on x86 alignment checking for **everything that
+executes next** — the guest, and kvmu's own signal handler, whose optimised Rust
+does misaligned stack stores (`mov %eax,0x1e(%rsp)`). The first
+`stac`-bracketed `clear_user()` — `padzero()` zeroing `/init`'s BSS — therefore
+killed the process, and the crash reporter died the same way trying to report it.
+
+AC is now virtual (`Sregs::ac`), exactly like IF, and `Regs::store_to` masks bit
+18 out of the EFLAGS it writes as a backstop.
+
+**The other half of the same fix**: Linux's `do_user_addr_fault()` treats
+"SMAP on, supervisor access, and `regs->flags & X86_EFLAGS_AC` clear" as a SMAP
+violation and oopses *without even consulting the exception table*. So the
+virtual AC has to be spliced into the RFLAGS pushed on the exception frame, or a
+perfectly ordinary `clear_user()` fault kills the guest instead of being fixed
+up. `deliver_vector` now splices AC alongside IF, and `iret` restores it.
+
+That took the guest from a host `SIGBUS` to a clean guest oops to no oops at all.
+
+### CPL: the guest's word *and* the live GS half
+
+Publishing CPL from `arch_exit_to_user_mode()` alone was not enough, and the
+failure was instructive:
+
+```
+BUG: unable to handle page fault for address: 000010003ea06004
+#PF: user read access in kernel mode        <- "user" is *our* mistake
+RIP: common_interrupt_return+0x34           <- mov %gs:0x6004,%rsp
+```
+
+The C hook publishes "going to userspace", but several instructions of
+`entry_64.S` still run afterwards and touch per-CPU data through `%gs`. Believing
+the hook alone makes those *kernel* accesses look like user accesses, and the
+shadow MMU rejects them against a supervisor page.
+
+`swapgs` is the last instruction before `iretq`, and it *is* privileged, so it
+traps. CPL is now `published_ring == 3 && user_gs`: the guest supplies the
+intent, `swapgs` supplies the instant. (Deriving it from `swapgs` *alone* was
+tried earlier and reverted — one unpaired `swapgs` inverts the sense for good.)
+
+### Two more real bugs on the way through
+
+**The signal trampoline made a syscall before SUD was disarmed.**
+`kvmu_signal_trampoline` restores the host FS base with `arch_prctl` *before*
+tail-calling `on_signal`. With SUD armed that syscall traps straight back into
+the trampoline and recurses until the process dies (`SIGSYS`). The trampoline now
+clears the selector as its very first instruction — a plain byte store, no
+syscall of its own.
+
+**Interrupt delivery must enter ring 0 before it touches anything.** Hardware
+switches privilege first, so reading the TSS and pushing the interrupt frame are
+*supervisor* accesses. Setting `cpl = 0` after the pushes meant they were checked
+as user accesses and injection failed with a permission violation on the entry
+stack.
+
+### Where the boot stops now — `TSS.RSP0` reads back wrong
+
+**Guest userspace now runs.** For the first time in the project:
+
+```
+user:true faults = 5        <- the shadow MMU serving guest userspace
+RING3 deliveries = 1        <- the ring 3 -> ring 0 stack switch, executing
+```
+
+The remaining failure is precise:
+
+```
+kvmu: RING3 vector=14 tr_base=0x100003000 rsp0=Ok(100003000)
+      user_rsp=0xfffb9a29e90 rip=0xf9bcef581ae
+kvmu: EXIT PageFault { gva: 0x100001ff8, error_code: 3 }
+```
+
+`rsp0` comes back **equal to `tr_base`**, which cannot be right: guest kernel
+stacks are vmalloc'd and appear as `0x2000_0000_xxxx` in every oops. So the guest
+takes its #PF on a "stack" that is the TSS itself, scribbles over the
+`cpu_entry_area`, and the next fault cannot be injected.
+
+The descriptor decode itself is confirmed correct — `desc=0x0000890030004087/0x1`
+is a present (`0x89`) 64-bit TSS based at `0x100003000` — so the suspicion is the
+**read** of `sp0`, not the base. `read_linear(tr_base + 4, 8)` is an unaligned
+8-byte read straddling offset 4 of the TSS; dump the first 24 bytes of the TSS
+and compare against the guest's `cpu_tss_rw` to see whether the value is being
+misread or is genuinely stale (the `cpu_entry_area` alias is read-only and
+`__switch_to` writes the RW alias — if those two are not coherent in the shadow,
+that is the bug and it is the same aliasing class as `__text_poke`).
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -975,8 +1200,8 @@ bare metal (no nested virt exposed to the guest)
 └── ordinary cloud VM          <- no /dev/kvm, unprivileged
     └── kvmu                   <- our userspace "KVM"
         └── Firecracker        <- unmodified, recompiled against the facade
-            └── microVM        <- Linux boots to completion, unpacks the
-                                  initramfs, dies entering /init  **** WE ARE HERE
+            └── microVM        <- Linux boots to completion and reaches
+                                  "Run /init as init process"   ***** WE ARE HERE
 ```
 
 | piece | state |
@@ -1000,36 +1225,40 @@ bare metal (no nested virt exposed to the guest)
 | ACPI/MADT, symmetric I/O mode, I/O APIC timer routing | **working** |
 | TSC frequency via CPUID 0x15/0x16, measured from the host | **working** |
 | oops output (`Code:` bytes) | **working** — low-half `maccess.c` fix |
-| **guest kernel boots to `/init`** | **working** — 210 log lines, initramfs unpacked |
-| **entry into guest userspace** | **blocked** — the next task, see below |
+| idle vCPU parks and reports `EAGAIN`, not an exit | **working** |
+| **guest kernel boots to completion** | **working** — reaches `Run /init as init process` |
+| CPL published by the guest (3rd field of the paravirt word) | **built** — the transition cannot be seen otherwise |
+| SUD machinery, incl. the sigreturn exempt range | **built**, not yet armed in a boot |
+| `syscall`/`sysret` reflection, `ltr`/TSS stack switch | **built**, never yet executed |
+| **`kernel_execve()` loading `/init`** | **blocked** — nested fault in `padzero()`'s `clear_user()` |
+| guest FS base | still tracked but not applied (§3) |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step — enter guest userspace
+### Next step — the nested fault while loading `/init`
 
-The kernel side is done. What remains for the Definition of Done is the handoff
-to `/init`, and both halves of it are already built and validated in isolation
-(§3, "Segment bases" and `scripts/probe-primitives.c`); they have simply never
-been connected, because until now nothing ever reached userspace.
+The guest never reaches userspace, so debug this before anything ring-3 related.
 
-1. **Syscall User Dispatch.** A guest-userspace `syscall` must arrive as `SIGSYS`
-   rather than executing against the *host* kernel. The primitive is measured and
-   works in all three target environments. Remember it is a **trap**: `syscall`
-   has already advanced RIP and left the return address in RCX, so unlike the
-   privileged-instruction path RIP must not be rewound.
-2. **FS base.** Tracked in `sregs` today but deliberately *not* applied, because
-   FS is where the **host's** TLS lives and a guest FS base makes the signal
-   handler fault on its first libc call. The handler has to restore the host FS
-   in RIP-relative asm before any Rust runs. GS is already handed to the guest
-   outright and is the working model for this.
-3. **CPL.** `user: false` is currently hard-coded at the fault-translation call
-   site; guest userspace has to be distinguished so the shadow MMU applies user
-   permissions, SMEP and SMAP correctly. The stac/clac work above already put the
-   AC half of that in place.
-
-Only then is the remaining list worth touching: `irqfd`/`ioeventfd` pumping for
-virtio, and PKU isolation (bring-up only — not for untrusted guests).
+1. **Identify the second signal.** Log signal number, `si_addr` and `REG_ERR` at
+   the top of `on_signal` whenever a handler is entered while one is already
+   active (a simple depth counter). That distinguishes "a legitimate recursive
+   shadow fill" — which the fill path is explicitly designed to survive — from a
+   host bug, and it is the one fact currently missing.
+2. **Check the `stac`/`clac` + SMAP interaction.** The outer fault is a
+   supervisor write to a *user* page with `RFLAGS.AC` set. `service_fault` masks
+   `CR4.SMAP` out of the walk when AC is set, but `AC` is read from
+   `self.regs.rflags` — confirm that is the guest's live value at that moment and
+   not a stale copy, and that the resulting fill really maps the page writable.
+3. **Then** the three built-but-unreached paths (SUD arming, `user: true` fills,
+   the TSS stack switch) all come alive at once on the first ring-3 fault. None
+   has executed; expect to debug them together.
+4. **Then the FS base** (§3). musl sets up TLS immediately via
+   `arch_prctl(ARCH_SET_FS)`, which is tracked but not applied, so guest
+   userspace would read the *host's* TLS. Applying it needs the handler to
+   restore host FS in RIP-relative asm before any Rust runs; GS is already handed
+   to the guest outright and is the working model.
+5. Only then: `irqfd`/`ioeventfd` pumping for virtio.
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
@@ -1171,6 +1400,24 @@ with none of the `kernel/` patches applied.
 * **A signal handler must not assume the trapped context is the guest's.** A
   fault taken inside `kvmu_guest_enter` carries trampoline state, not guest
   state; capturing it into `Vcpu::regs` corrupts the register file (§6).
+* **Not every privilege transition traps.** `iretq` to a CS with RPL 3 is a
+  *same-privilege* return when the host CPL is already 3, so the guest enters
+  its own userspace natively and invisibly. Kernel-to-kernel `iret` traps only
+  because returning to RPL 0 is illegal at CPL 3. Assume nothing about what
+  faults -- check the direction of the privilege change.
+* **Diagnostics run in the signal handler too.** `std::env::var_os` on the fault
+  path allocates and locks, and killed the process from inside the handler. Any
+  flag read there must be a plain atomic published from host context, with no
+  lazy initialisation -- caching alone is not enough.
+* **UMIP silently steals five instructions.** On a host with UMIP, `sgdt`,
+  `sidt`, `sldt`, `str` and `smsw` are emulated by the *host kernel* and return
+  *host* values; no signal reaches kvmu, so no decoder arm can help. They have to
+  be removed from the guest.
+* **An exit the VMM merely does not handle is as fatal as a wrong one.**
+  Firecracker aborts on any `VcpuExit` variant its match does not name, so an
+  idle vCPU must return `EAGAIN` rather than any exit at all. When adding a
+  facade behaviour, check the VMM's *match arms*, not just that the value is
+  plausible.
 * **A primitive with no callers is not a working feature.** `Shadow::invlpg()`
   and `Shadow::flush_all()` were both implemented, unit-tested and described in
   this file as working, while nothing in the instruction path ever called them.

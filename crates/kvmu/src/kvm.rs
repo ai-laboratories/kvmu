@@ -543,8 +543,21 @@ impl VcpuFd {
 
             if self.halted {
                 // Parked. Only a deliverable interrupt resumes the guest.
+                //
+                // Real KVM never hands the VMM an exit for an idle vCPU, and
+                // `Unknown` is fatal to Firecracker ("Unexpected kvm exit
+                // received") -- which killed the VM the moment the guest
+                // reached its idle loop, the very last thing a successful boot
+                // does before running `/init`.
+                //
+                // `EAGAIN` is the honest answer and the one the VMM already
+                // understands: Firecracker maps it to `VcpuEmulation::Handled`
+                // and simply calls again, which is what a VMM does when
+                // `KVM_RUN` is interrupted with nothing to report.
                 if !self.vcpu.irq_enabled() || self.irq.highest().is_none() {
-                    return Ok(VcpuExit::Unknown);
+                    // Don't spin the VMM's loop at full tilt for an idle guest.
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    return Err(KvmError::Io(io::Error::from_raw_os_error(libc::EAGAIN)));
                 }
                 self.halted = false;
             }
@@ -552,12 +565,10 @@ impl VcpuFd {
             let exit = self.vcpu.run();
             match exit {
                 Exit::Hlt => {
-                    // Park and let the caller poll again rather than surfacing
-                    // an exit Firecracker would treat as an error.
+                    // Park rather than surfacing an exit Firecracker treats as
+                    // an error. The wait itself is handled at the top of the
+                    // loop, which is also where the clock is advanced.
                     self.halted = true;
-                    if !self.vcpu.irq_enabled() || self.irq.highest().is_none() {
-                        return Ok(VcpuExit::Unknown);
-                    }
                     continue;
                 }
                 Exit::Io { dir, port, size, value } => {
