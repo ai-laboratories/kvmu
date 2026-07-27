@@ -1417,6 +1417,63 @@ produces the `MmioWrite`.
 This is what a block device needs. It changes nothing for the current initramfs
 boot, which has no virtio devices at all.
 
+### **virtio-blk: a real disk-backed rootfs boots under kvmu**
+
+`scripts/make-rootfs.sh` builds an ext4 image from the same userspace the
+initramfs carries (no root needed: `mke2fs -d` populates through libext2fs, and
+`CONFIG_DEVTMPFS_MOUNT=y` means the kernel creates `/dev` itself). Booting it
+with `root=/dev/vda` under kvmu:
+
+```
+[    0.303508] virtio_blk virtio0: [vda] 131072 512-byte logical blocks (67.1 MB)
+[    0.324180] EXT4-fs (vda): recovery complete
+[    0.325197] EXT4-fs (vda): mounted filesystem with ordered data mode
+[    0.472086] kvmu-init: ======== LOW-HALF GUEST USERSPACE IS ALIVE ========
+[    0.732315] kvmu-init:   child 1: forked-ok-1
+[    0.788580] kvmu-init: ======== DONE ========
+[    2.808762] reboot: System halted
+```
+
+Mounting ext4 is the proof: it is real block I/O through the virtqueue, so the
+**`ioeventfd` notify and the `irqfd` completion interrupt both work end to end**,
+not just in unit tests.
+
+**The kvmu fix this needed**: an `irqfd` GSI has to be offered to the **8259 as
+well as the I/O APIC**. Which one is listening depends on how the guest booted --
+a guest that parsed ACPI is in symmetric I/O mode, one booted `acpi=off` is in
+virtual-wire mode on the PIC -- and a device interrupt offered only to the I/O
+APIC is simply never delivered, so the first block request hangs for ever. This
+is exactly the lesson the PIT tick taught earlier, arriving again.
+
+#### Two guest-kernel findings, both of which reproduced on real KVM
+
+Testing under stock Firecracker with `/dev/kvm` **first** was what kept these
+from being mistaken for kvmu bugs. Neither is.
+
+1. **`CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES` was missing.** Firecracker has no PCI
+   and no device tree; it declares virtio devices on the kernel command line
+   (`virtio_mmio.device=4K@0xc0001000:5`), and that option is what makes the
+   driver parse them. Without it `VIRTIO_MMIO=y` still builds, the device is
+   never probed, and the boot dies with `Cannot open root device "vda" ... error
+   -6`. Now in `kernel/lowhalf.config`.
+
+2. **ACPI and the legacy IRQ descriptors.** With ACPI parsed, the guest sees no
+   PC-AT 8259 in Firecracker's MADT, so `nr_legacy_irqs()` is 0 and **no legacy
+   IRQ descriptors are preallocated** (`preallocated irqs: 0`). `request_irq(5)`
+   for the command-line virtio device then fails with `-EINVAL`, deep inside
+   `virtio_find_vqs`, with no message of its own -- the only visible symptom is
+   `probe of virtio0 failed with error -22`. Booting `acpi=off` restores the
+   legacy path (`preallocated irqs: 16`) and everything works.
+
+   Worth noticing the irony: this only became reachable **because** fixing shadow
+   invalidation made ACPI parse correctly in the first place. Before that the
+   guest was reading stale tables, concluded there was a PIC, and preallocated
+   16 IRQs by accident.
+
+Finding (2) was four rounds of instrumenting the guest driver to locate, because
+every candidate call in `virtblk_probe` logs before returning `-EINVAL` and the
+one that actually failed -- `virtio_find_vqs` -- does not.
+
 ### Performance against real KVM — measured
 
 `scripts/bench-kvm-vs-kvmu.sh`. Same `vmlinux`, same initramfs, both ways: the
@@ -1489,9 +1546,10 @@ both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
 None of this is required for the Definition of Done, which boots from an
 initramfs with no drives.
 
-1. **virtio** — `irqfd`/`ioeventfd` are pumped now (above), but no guest has
-   been booted with an actual virtio device yet. That is the next thing to try:
-   a rootfs on `virtio-blk` rather than an initramfs.
+1. **virtio** — `virtio-blk` boots a real rootfs (above). `virtio-net` is
+   untried, and the guest currently needs `acpi=off`; making the ACPI path work
+   means either Firecracker describing the device in the DSDT or the guest
+   allocating an IRQ descriptor for a command-line virtio device.
 2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
 3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.

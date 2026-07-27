@@ -1503,13 +1503,25 @@ impl Vcpu {
         self.clock_ns = now_ns;
 
         // Route anything an `irqfd` poller asserted since we last looked. It can
-        // only set a bit -- the GSI -> vector mapping lives in the I/O APIC,
-        // which is ours.
+        // only set a bit -- turning a GSI into a vector needs an irqchip, and
+        // those are ours.
+        //
+        // It has to go to *both* controllers for the same reason the PIT tick
+        // does: which one is listening depends on how the guest was booted. A
+        // guest that parsed ACPI is in symmetric I/O mode on the I/O APIC; one
+        // booted with `acpi=off` is in virtual-wire mode on the 8259, and a
+        // device interrupt offered only to the I/O APIC is simply never
+        // delivered -- the guest's first block request hangs for ever.
         let mut pending = self.gsi.take();
         while pending != 0 {
             let gsi = pending.trailing_zeros();
             pending &= pending - 1;
             self.raise_gsi(gsi as usize);
+            if gsi < 16 {
+                if let Some(pic) = self.pic.as_mut() {
+                    pic.raise(gsi as u8);
+                }
+            }
         }
 
         // The 8254's channel-0 output is wired to *both* interrupt controllers,
