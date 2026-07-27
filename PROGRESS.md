@@ -1,0 +1,855 @@
+# PROGRESS — living log
+
+**Keep this file updated.** It is the handoff document: what we're building, what
+works, what is a proven dead end, exactly where we are stuck, and what to do
+next. A new session should be able to read this file and resume without
+re-deriving anything.
+
+Last updated: 2026-07-27 (**unmodified Firecracker now runs on kvmu** and boots the guest into kernel C code)
+
+---
+
+## 1. The goal (Definition of Done)
+
+Run a **fully booted Firecracker microVM** inside an ordinary cloud VM whose host
+has **no nested virtualisation** and which therefore has **no `/dev/kvm`**.
+
+```
+bare metal (no nested virt exposed to the guest)
+└── ordinary cloud VM          <- no /dev/kvm, unprivileged
+    └── kvmu                   <- our userspace "KVM"
+        └── Firecracker        <- unmodified
+            └── microVM        <- Linux, fully booted   <== DoD
+```
+
+Not done. Section 6 says exactly where we are.
+
+---
+
+## 2. How it works (the core idea)
+
+Guest ISA == host ISA == x86-64. So **don't emulate — execute**. Guest
+instructions run on the real CPU in ring 3; we intercept only what the hardware
+refuses to run there, using stock unprivileged Linux facilities:
+
+| Guest action | Host mechanism | Signal |
+|---|---|---|
+| `hlt`, `in`/`out`, `mov %cr*`, `rd/wrmsr`, `cli`, `swapgs`, `lgdt`, `invlpg` | #GP at CPL 3 | `SIGSEGV` |
+| `cpuid` | Intel CPUID faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) | `SIGSEGV` |
+| guest-userspace `syscall` | Syscall User Dispatch | `SIGSYS` |
+| unmapped guest page | host page fault | `SIGSEGV` |
+| **everything else** | **runs natively, full speed** | — |
+
+`run()` saves host state with `getcontext`, enters the guest with hand-written
+asm, and a trap lands in a signal handler holding the guest's whole register file
+in the `ucontext`. From there we either patch the context and return (`sigreturn`
+resumes the guest — the emulate path), or redirect the context to a trampoline on
+the host stack (the VM-exit path).
+
+**The blocker this design has to solve:** a guest Linux kernel lives at
+`0xffff8880…`, and host userspace cannot map above 2^47. So a stock kernel can
+neither be executed nor have its pointers dereferenced. Our answer is to
+**rebuild the guest kernel with its memory layout in the low half**, so it runs
+natively with zero binary translation (see §5).
+
+---
+
+## 3. What works (verified, with evidence)
+
+### Direct-execution engine — working
+* 128 tests green (`cargo test --release`): decoder, memory slots, page-table
+  walker, and end-to-end tests that execute real guest instructions and assert
+  the exit sequence.
+* Port I/O follows KVM's exit/completion protocol (`in` value supplied by the VMM
+  reaches guest RAX).
+* Synthetic CPUID — guest sees `GenuineIntel` and our feature bits, not the host's.
+
+### Runs in all three target environments
+Measured with the same 800M-guest-instruction demo, 8 instructions emulated:
+
+| environment | rate | notes |
+|---|---|---|
+| bare metal | 13.4 G insn/s | ≈2.9 IPC — genuinely native |
+| non-nested KVM VM (no `/dev/kvm`) | 7.45 G insn/s | the actual target |
+| Docker, **default seccomp**, no `--privileged` | 4.93 G insn/s | `kvm-in-docker` premise holds |
+
+All 13 privileged instructions trap and resume, CPUID faulting works, and SUD
+works in every one of those environments.
+
+### Shadow MMU — working, and proven under direct execution
+`crates/kvmu/src/mmu.rs`. Guest paging is projected onto host paging with the
+identity relation **GVA == HVA**, which is exactly what the low-half kernel port
+buys: every address the guest can name is one host userspace can `mmap`. Guest
+code then dereferences its own pointers natively, and a miss arrives as
+`SIGSEGV`.
+
+* Full 4-level walker: 4K/2M/1G pages, permissions intersected across levels,
+  CR0.WP, EFER.NXE, SMEP, SMAP, reserved-bit detection, A/D bits set atomically,
+  non-canonical addresses reported as #GP rather than #PF, and hardware-accurate
+  `error_code` composition.
+* `crates/kvmu/tests/shadow_paging.rs` runs **real guest code on the real CPU**
+  from guest VAs that exist only in the guest's own page tables. It proves
+  demand paging, that a read-only guest PTE yields a read-only host mapping,
+  that NX is enforced on fetch, and that `invlpg` / CR3 reload re-translate.
+  Nothing is simulated: a wrong translation or permission would be caught by the
+  CPU itself.
+
+**Invalidation deliberately keeps no bookkeeping** — `invlpg` maps `PROT_NONE`
+over one page, a CR3 write maps `PROT_NONE` over the whole window in a single
+syscall. Both are idempotent, so they are correct whether or not the page was
+mapped. That is not just tidy: the fill path runs *inside a signal handler*,
+where allocating from the host heap could deadlock against a `malloc` lock held
+by another thread. With nothing to track there is nothing to allocate.
+
+The access type never has to be recovered by decoding the faulting instruction:
+the host CPU already put the page-fault error code in `uc_mcontext.gregs[REG_ERR]`.
+
+### MMIO exits — working
+A guest access to a GPA with no memory slot behind it is an MMIO access. The
+shadow MMU detects it (translation succeeds, `is_ram` says no) and emulates the
+instruction into `Exit::Mmio { gpa, size, write, value }`, with reads completed
+by the VMM through `complete_mmio_read()` exactly as port I/O already was.
+
+The decode job turned out to be much smaller than feared: **the effective address
+never has to be computed**, because the CPU already put it in `siginfo.si_addr`.
+So none of ModRM's addressing modes need interpreting — only enough of the
+encoding to recover width, direction, and which register the value comes from or
+goes to. `decode_mem_access()` covers `mov` (register and immediate forms),
+`movzx`, `movsx` and `movsxd`, which is what Linux's `readb`/`writel`/... family
+compiles to. Anything else — a read-modify-write like `add %eax,(%rbx)`, or
+`AH`/`CH`/`DH`/`BH` without REX — is **refused**, so an instruction we do not
+fully understand produces an honest `Exit::Fault` instead of silently corrupting
+guest state.
+
+Verified with real guest code against an unbacked GPA: read, write, byte/word/
+dword widths, `movzx` zero-extension, `movsx` sign-extension, the displacement
+appearing in the reported GPA, and the undecodable case.
+
+### Exception reflection — working
+`inject_exception(vector, error_code)` reads the gate from the guest's own IDT
+(through the guest's page tables), builds the 64-bit interrupt frame on the guest
+stack, and vectors there. Guest kernel code runs in host ring 3, so a guest-kernel
+exception is a *same-privilege* event: no stack switch, no TSS lookup. `iretq` is
+intercepted and emulated to undo it.
+
+A guest #PF is now reflected into the guest rather than exiting, which is what
+real KVM does — hardware vectors it without the VMM ever seeing it. A guest with
+no IDT yet (early boot, or a test harness) still gets `Exit::PageFault`.
+
+The end-to-end test is the one that matters: the guest takes a #PF on a
+not-present page, **its own handler runs as native code**, fixes its page table,
+`iret`s, and the faulting instruction is retried and succeeds. RSP is restored
+exactly.
+
+Details that are easy to get wrong and are handled: RSP is aligned to 16 before
+the frame is pushed; the pushed RFLAGS carries the guest's *virtual* IF from
+`sregs` rather than the host's real one; an interrupt gate (type `0xE`) masks
+interrupts and a trap gate (`0xF`) does not; and `iret` restores only the flags
+ring 3 may actually set, never IF or IOPL.
+
+Not yet handled, and reported rather than faked: **IST gates**, which switch to a
+stack named by the TSS. Linux uses IST only for #DF/#NMI/#MC/#DB.
+
+### Segment bases — working
+x86-64 Linux reaches **every** per-CPU variable through `%gs`, so this is not
+optional. Measured on the host: `FS base = 0x7566…` (glibc TLS), **`GS base = 0`
+and unused**. So GS is handed to the guest outright — the real hardware GS base
+is programmed from `sregs.gs_base`, and `%gs:offset` in guest code executes
+natively with no software path at all.
+
+* `wrmsr`/`rdmsr` on `MSR_{FS,GS,KERNEL_GS}_BASE` are tracked in `sregs`, and a
+  write to `MSR_GS_BASE` takes effect on the hardware immediately.
+* `swapgs` exchanges the two halves and re-programs the base before returning to
+  guest code.
+* GS is handed back to the host on every VM exit.
+
+**FS is tracked but deliberately not applied.** FS is where the *host's* TLS
+lives, so a guest FS base would make the signal handler fault on its first libc
+call. Applying it needs the handler to restore host FS in asm before any Rust
+runs (§9). Guest userspace is not wired up yet, so this does not block a boot.
+
+`arch_prctl(ARCH_SET_GS)` is used rather than `wrgsbase`; the host does have
+`fsgsbase`, so that is an easy optimisation once there is a boot to measure. It
+only runs on a guest entry or a `swapgs`, never per memory access.
+
+### Interrupt injection — working
+`IrqLine` is a lock-free 256-bit pending set behind an `Arc`, clonable to a timer
+thread or irqchip, so interrupts can be raised from another thread while the vCPU
+is executing guest code. It is lock-free because it is also read from the signal
+handler.
+
+Delivery is gated on the guest's virtual IF (`sregs.interrupts_enabled`, already
+maintained by `cli`/`sti`) and happens at the four points hardware would allow:
+
+| point | why |
+|---|---|
+| guest entry | anything raised while we were outside |
+| `sti` | unmasking makes a held-off vector deliverable |
+| `iret` | restores IF, so the *next* pending vector goes in |
+| async kick (`SIGUSR1`) | pulls the vCPU out of a running guest |
+
+The `iret` point was **found by a failing test**: with two vectors pending, only
+one was delivered, because after the handler returned there was no boundary at
+which the second could be taken.
+
+The highest-numbered pending vector wins, matching x86 priority.
+
+The async path is the one that matters for a timer tick, and it is tested
+without any way to pass by accident: the guest spins on a memory location that
+**only the interrupt handler ever writes**, on a separate thread, while the test
+raises a vector and `tgkill`s the vCPU thread. If delivery did not work the test
+would hang rather than pass.
+
+### Local APIC — core working
+`crates/kvmu/src/lapic.rs`. Firecracker requires an **in-kernel** irqchip
+(`KVM_CREATE_IRQCHIP`), so LAPIC accesses must never surface as an MMIO exit.
+They do not: the guest's `mov` to `0xfee000xx` faults, the shadow MMU sees a GPA
+with no RAM behind it, and the access is routed to the device and retired in
+place. The end-to-end test asserts the exit is `Hlt`, not `Mmio` — i.e. that the
+VMM never saw it.
+
+Working: the register page with correct read-only/reserved behaviour, aligned
+32-bit-only access, SVR software-enable, TPR/PPR, ISR + EOI, and the timer in
+one-shot and periodic modes with the divide configuration honoured.
+
+The timer is driven by an **injected nanosecond clock** (`advance_clock`) rather
+than reading one itself, which keeps it deterministic under test and lets the VMM
+choose between a `timerfd`, a run-loop poll, or a synthetic clock.
+
+One behaviour that is easy to get backwards and is tested: a masked or
+software-disabled APIC **still counts down**, it just does not deliver. Stopping
+the countdown instead would kill the timer permanently the first time a guest
+masks it.
+
+Still missing, and the reason a real kernel will not trust this yet: **the PIT
+and IOAPIC**. Linux calibrates the LAPIC timer against the PIT or HPET, so
+`APIC_TIMER_HZ` is currently a nominal value nothing can check. IPIs are absent
+too, but they need SMP.
+
+### PIT and 8259 PIC — working
+`crates/kvmu/src/pit.rs`, `crates/kvmu/src/pic.rs`. Both are in-kernel: guest
+`in`/`out` on their ports is retired without the VMM ever seeing it, the same way
+LAPIC MMIO is. The end-to-end tests assert `Exit::Hlt` rather than `Exit::Io`,
+which is what proves it.
+
+**Why the PIT counts in real time.** Guest `rdtsc` executes *natively* and
+returns the host TSC, so for `pit_calibrate_tsc()` to arrive at a truthful number
+the PIT must advance at the true 1.193182 MHz in real host time. Counters are
+therefore derived from elapsed nanoseconds when the guest reads them, never
+stepped by a tick — which also means an infrequently-polled PIT is still exactly
+right, with no drift to accumulate. A test asserts that a 10 ms program takes
+10 ms.
+
+The calibration path is reproduced instruction-for-instruction in a test: gate
+low via port `0x61`, channel 2 into mode 0, write the latch, gate high, then poll
+bit 5 of `0x61` for the output to go high. That bit is the whole reason channel 2
+and port `0x61` exist here.
+
+The PIC's awkward part is that each port means something different depending on
+where you are in the ICW1..ICW4 sequence, so that state machine is the device.
+Fixed priority, cascade through master IRQ2, specific and non-specific EOI, and
+OCW3's register select are all modelled and tested. A guest programming it with
+Linux's exact `init_8259A()` sequence gets IRQ0 mapped to its chosen base.
+
+Wired together: PIT channel 0 → IRQ0 → PIC → vector → `IrqLine` → the vCPU's
+next delivery point → the guest's own handler. That whole chain is one test.
+
+### I/O APIC — working
+`crates/kvmu/src/ioapic.rs`. The piece that turns a device's interrupt line into
+a vector, so it is what `irqfd` will sit on. MMIO at `0xfec00000`, programmed
+through an index/data register pair, with 24 redirection entries. It plugs into
+the same MMIO route the LAPIC already used.
+
+The part that matters is **level vs edge**. A level-triggered entry sets *remote
+IRR* on delivery and will not deliver again until the LAPIC's EOI clears it —
+that interlock is what stops a still-asserted device line from re-interrupting
+before its handler has quiesced the device. So a guest `mov` to the LAPIC EOI
+register also has to reach the I/O APIC, and it does; without that wiring a level
+device would interrupt exactly once and then go silent forever.
+
+Both directions are tested from real guest code: a guest driver programs entry 5
+over MMIO, a device asserts the GSI, and the vector arrives at the guest's own
+handler; and a handler that writes the LAPIC EOI releases the level line so it
+can fire again.
+
+Writing an end-to-end test for the *still-asserted* case livelocked, which is the
+correct behaviour rather than a bug: a device that never drops its line keeps
+interrupting forever. The unit tests cover that path; the end-to-end test models
+a driver that quiesces its device.
+
+### KVM object model — working, and measured against Firecracker's source
+`crates/kvmu/src/kvm.rs`, `crates/kvmu/tests/kvm_abi.rs`. Not a guess at the ABI:
+Firecracker v1.13.1's source was downloaded and its `kvm-ioctls` call surface
+enumerated (it pins `kvm-ioctls 0.23` / `kvm-bindings 0.13`). The integration
+test walks the same path `Vmm::new()` takes and then runs real guest code:
+
+```
+Kvm::new()                       api version 12, then 14 capability checks
+kvm.create_vm()
+vm.set_tss_address(0xfffbd000)
+vm.create_irq_chip()             -> LAPIC + 8259 + I/O APIC
+vm.create_pit2(SPEAKER_DUMMY)    -> PIT
+vm.set_user_memory_region(..)
+vm.create_vcpu(0)
+loop { match vcpu.run()? { .. } }
+```
+
+Confirmations from reading the source rather than assuming:
+* the 14 required capabilities match what DESIGN.md already listed;
+* `KVM_PIT_SPEAKER_DUMMY` exists specifically so that **port `0x61` does not
+  exit to userspace** — which our PIT already handles in-kernel;
+* the x86-64 ordering constraint is real: the irqchip must be created *before*
+  `KVM_CREATE_VCPU`.
+
+**`Hlt` never reaches the VMM.** Firecracker treats a `Hlt` exit as fatal
+because real KVM parks a halted vCPU internally, so `VcpuFd::run()` parks and
+resumes on a deliverable interrupt. Tested: the guest halts, a device raises a
+vector, and the guest wakes, takes its handler, and runs on past the `hlt`.
+
+#### Guest RAM: adoption, not discovery
+The shadow MMU aliases every guest frame at a second host address, which a
+private anonymous mapping cannot do — but an unmodified VMM allocates exactly
+that. **`adopt_region()` re-backs the VMM's mapping in place**: create a `memfd`
+of the same size, copy the existing contents in, then `MAP_FIXED` it over the
+VMM's own range. The VMM keeps its `userspace_addr`, sees the same bytes, and
+needs no source change.
+
+Copying first is not optional — a VMM may populate guest memory *before*
+registering it, and silently zeroing a loaded kernel would be a miserable bug to
+find. A test writes a pattern before registration and asserts it survives.
+
+**Dead end found on the way:** recovering the descriptor from
+`/proc/self/map_files` would have been tidier, but those symlinks are `EPERM` to
+an unprivileged process — measured on the target host, listing works and
+`open()` does not.
+
+#### Known limit
+`VmLayout` puts the arena and the 16TB shadow window at fixed host addresses, so
+**one process hosts one VM** (which is how Firecracker runs anyway).
+`create_vm_with_layout()` exists for tests that need several. SMP will also need
+`Shadow` shared behind an `Arc` rather than owned by the vCPU, since every vCPU
+of a VM shares one guest address space.
+
+### **Unmodified Firecracker runs on kvmu** — the DoD path is open
+`crates/kvm-ioctls-kvmu/` is a `kvm-ioctls`-shaped facade over kvmu, substituted
+with a Cargo `[patch]`. Firecracker's *source is not edited* — only its
+dependency is redirected, which the constraints explicitly allow. Reproduce with
+`scripts/fc-build-patched.sh`.
+
+```
+Running Firecracker v1.13.1
+Artificially kick devices
+Successfully started microvm that was configured from one single json   <== past /dev/kvm
+kvmu: INJECT vector=14 err=Some(0) at rip=0x421421bb cr2=0x100000007000
+kvmu: INJECT vector=6  err=None    at rip=0x4214dd54
+```
+
+Read that trace carefully, because it is the whole thesis working at once:
+
+* Firecracker got through its **entire** startup — capability gate, irqchip,
+  PIT, memory registration, vCPU creation, CPUID normalisation, register setup —
+  and started the microVM. The baseline dies at `open("/dev/kvm")`.
+* The guest ran `startup_64` → `secondary_startup_64` → `x86_64_start_kernel`,
+  switching to **its own CR3** and jumping to its **low-half virtual** text at
+  `0x410000ac`, with every page arriving by demand fault through the shadow MMU.
+* `INJECT vector=14 ... cr2=0x100000007000` is `copy_bootdata` touching
+  `__va(real_mode_data)` — the direct map at 16TB. kvmu vectored the #PF into
+  the guest's **own** early handler, which called `early_make_pgtable`, built the
+  mapping, `iret`ed, and the guest carried on. That is exception reflection
+  working inside a real Linux kernel.
+* `INJECT vector=6` is a `WARN()` in the FPU xstate init, delivered as #UD.
+
+### Where the Firecracker boot stops now
+The guest halts in `early_fixup_exception` (`Exit::Hlt` at `0x42158adf`) after
+that #UD. Its early handler could not fix up the `WARN()` and took the panic
+path. Nothing prints, because the fault happens **before `parse_early_param()`**
+sets up `earlyprintk` — the same silent-failure signature this project started
+with, and `scripts/kvmboot.c` is the tool for it.
+
+Prime suspect: the synthetic CPUID's xstate story is not self-consistent.
+`paranoid_xstate_size_valid` should not run at all now that leaf 1 ECX omits
+XSAVE/OSXSAVE, so either something still advertises it or that WARN comes from
+elsewhere. **Note that `set_cpuid2` is a no-op in the facade** — the guest sees
+kvmu's `default_cpuid()`, *not* the table Firecracker normalises and sets, so the
+two can disagree without anyone noticing. Reconciling them is the next task.
+
+### What the boot attempt found — six real bugs
+None of these were visible from unit tests; each needed a real kernel.
+
+**1. The shadow window has to span the guest's whole layout, not just its text.**
+It was based at 16TB, but a guest starts *identity-mapped*: its first addresses
+are Firecracker's boot layout (zero page `0x7000`, stack `0x8ff0`, kernel
+`0x1000000`). Then it needs the direct map at 16TB and vmemmap at 48TB. The
+window is now `[0x1000, 64TB)`. A window ending at 16TB stops one byte short of
+the first direct-map access a guest kernel ever makes.
+
+**2. This needs `vm.mmap_min_addr` lowered.** `0x7000` and `0x8ff0` are below the
+usual 64KB floor: `sudo sysctl -w vm.mmap_min_addr=4096`. Page zero is left
+unmapped deliberately, so a guest null dereference still faults.
+
+**3. Large-page fills must degrade to 4K at the window edge.** Firecracker
+identity-maps the first gigabyte with **2MB pages**, so the very first guest
+stack write asked to map `[0, 2MB)` — which straddles the window base. Falling
+back to a 4K fill is always safe: the shadow is a cache, so finer granularity is
+never wrong, only slower.
+
+**4. `sigaltstack` is per-thread; `sigaction` is not.** Firecracker creates vCPUs
+on the main thread and runs each on its own. The handler was registered
+process-wide but the alternate stack only existed on the creating thread, so the
+first fault taken on a not-yet-shadowed guest stack made the handler fault too —
+fatal, and invisible, because a fault inside a handler never reaches `on_signal`.
+`run()` now installs the alt stack on whichever thread enters the guest.
+
+**5. The guest can wipe the host's FS base without trapping.** `mov %eax,%fs`
+with a **null selector** is legal at CPL 3, so it executes natively and clears
+`FS_BASE` — and `secondary_startup_64` does exactly that. Rust's `thread_local!`
+is FS-relative, so the handler's first line dereferenced `%fs:-0xa8` against a
+zero base and died. Signals now enter through an asm trampoline that restores FS
+with a raw `arch_prctl` before any Rust runs. The value lives at the base of the
+thread's own alternate stack (found by masking RSP, guarded by a magic word),
+because a global would have one thread restoring another's — which cargo's
+concurrent tests catch immediately.
+
+**6. Instructions the "trapping subset" had never seen.** A real kernel entry
+uses them all in the first few hundred instructions: segment loads (`mov %eax,%ds`
+— and note the *null-selector* forms do **not** trap), `lretq` (the far return
+into the guest's own CS), `lgdt`/`lidt` with a real memory operand, `xgetbv`/
+`xsetbv`, and `ud2`. `lidt` mattered most: without honouring it we did not know
+the guest's IDT, so we could not vector its page faults — and Linux builds its
+early page tables *from its own #PF handler*. That needed a real
+effective-address decoder (`decode_ea`), the one place the CPU cannot hand us the
+address, because `lgdt`/`lidt` #GP at CPL 3 *before* touching memory.
+
+`ud2` is not an instruction we fail to understand — it exists to raise #UD, and
+`WARN()` depends on the handler decoding a bug-table entry and **continuing**.
+It is now injected rather than reported.
+
+### Facts measured from Firecracker's source, not assumed
+* It pins `kvm-ioctls 0.23` / `kvm-bindings 0.13`, and needs Rust **1.87.0**.
+* The public surface it imports is exactly: `Cap`, `DeviceFd`, `IoEventAddress`,
+  `Kvm`, `KvmRunWrapper`, `NoDatamatch`, `VcpuExit`, `VcpuFd`, `VmFd`.
+* **The only `kvm_run` field it touches is `immediate_exit`.** That is what makes
+  the facade possible at all — kvmu has no descriptor to `mmap`, so
+  `KvmRunWrapper` is an ordinary shared page.
+* It creates vCPUs **before** registering guest memory (`builder.rs:170-171`), so
+  a vCPU cannot snapshot the memory map at creation. Memory is synced lazily
+  behind a generation counter.
+* `KVM_PIT_SPEAKER_DUMMY` exists so port `0x61` does **not** exit to userspace —
+  which our in-kernel PIT already handles.
+* Capability numbering is historical and not guessable: an early version of
+  `cap` guessed `XSAVE`/`XCRS` as 70/71 (they are 55/56) and Firecracker aborted
+  with `Missing KVM capabilities: 0x38`. The facade now derives `Cap` from
+  `kvm_bindings` with a `const` assertion tying the two together.
+
+### Guest RAM: adoption, not discovery
+The shadow MMU aliases every guest frame at a second host address, which a
+private anonymous mapping cannot do — but an unmodified VMM allocates exactly
+that. `adopt_region()` re-backs the VMM's mapping in place: create a `memfd` of
+the same size, copy the existing contents in, then `MAP_FIXED` it over the VMM's
+own range. The VMM keeps its `userspace_addr`, sees the same bytes, and needs no
+source change.
+
+Copying first is not optional — a VMM may populate guest memory *before*
+registering it, and silently zeroing a loaded kernel would be a miserable bug.
+
+**Dead end found on the way:** recovering the descriptor from
+`/proc/self/map_files` would have been tidier, but those symlinks are `EPERM` to
+an unprivileged process — measured, listing works and `open()` does not.
+
+### Firecracker baseline failure — characterised
+In the non-nested VM, Firecracker v1.13.1 accepts its whole configuration and
+dies at exactly one point:
+```
+PUT /boot-source / /drives/rootfs / /machine-config   -> 204
+PUT /actions {"action_type":"InstanceStart"}
+  -> 400: Start microvm error: Kvm error:
+     Error creating KVM object: No such file or directory (os error 2)
+```
+That single `open("/dev/kvm")` is the entire gap.
+
+### Guest kernel baseline — working reference
+Linux 6.1 + Firecracker-validated config builds in our Docker toolchain and
+**boots under Firecracker on real KVM**, reaching the expected
+`mount_block_root` panic with no rootfs. Any later failure is attributable to our
+changes, not the config.
+
+### Low-half kernel — **boots to full userspace**
+| | `_text` virtual | physical |
+|---|---|---|
+| baseline | `0xffffffff81000000` | `0x1000000` |
+| low-half | **`0x0000000041000000`** | `0x1000000` |
+
+A Linux kernel living entirely below 2^47, with **no binary translation**, that
+boots under unmodified Firecracker on real KVM all the way to PID 1. Verified
+end-to-end with an Alpine initramfs (`scripts/make-initramfs.sh`):
+
+```
+Run /init as init process
+kvmu-init: ======== LOW-HALF GUEST USERSPACE IS ALIVE ========
+kvmu-init: uname: Linux (none) 6.1.0 #6 SMP PREEMPT_DYNAMIC x86_64 Linux
+kvmu-init: init pid=1 uid=0
+kvmu-init:   b0ae34f6000-b0ae34fc000 r--p ... /bin/busybox        <- ~11.0 TB
+kvmu-init:   fc6ccb03000-fc6ccb17000 r--p ... /lib/ld-musl-x86_64.so.1
+kvmu-init:   fff57d9a000-fff57dbb000 rw-p ... [stack]             <- ~16 TB
+kvmu-init:   fff57de0000-fff57de2000 r-xp ... [vdso]
+kvmu-init:   child 1: forked-ok-1 ... child 3: forked-ok-3
+kvmu-init:   tmpfs wrote 65536 bytes
+kvmu-init: _stext = 0000000041000000 T _stext
+kvmu-init: _etext = 0000000041c00588 T _etext
+kvmu-init:   refused, as designed          <- non-PIE ET_EXEC rejected
+```
+
+Every user VA is `>= 512GB` and `< 2^47`, and the guest reports its own kernel
+text at **`0x41000000`** — 1GB, in the low half. fork/exec, tmpfs, vdso and the
+PIE-only invariant all hold. **This was the blocker the whole design hinged on,
+and it is now closed.**
+
+**Reproduced from scratch.** The whole pipeline was rebuilt from a pristine
+`linux-6.1` tarball — `lowhalf.sh`, `lowhalf-head64.py`, `lowhalf.config`, build,
+boot — and produced a byte-identical layout and the same successful boot. Every
+patch applied cleanly with no manual intervention, so the scripts in `kernel/`
+are the whole story: there is no undocumented hand-editing hiding in the result.
+
+Artifact: `$KVMU_DIR/vmlinux-lowhalf-boots` (`KVMU_DIR` defaults to
+`~/.cache/kvmu-kernel`).
+
+### `scripts/kvmboot.c` — the tool that made the above tractable
+Firecracker reports a triple fault as a bare `KVM_EXIT_SHUTDOWN` with no
+register state, which is useless when the kernel dies before it can print.
+`kvmboot` reproduces Firecracker's exact boot environment (same GDT/IDT/page
+tables at `0x500`/`0x520`/`0x9000`, same zero page at `0x7000`, same register
+values, LinuxBoot 64-bit protocol) but dumps full vCPU state on any exit and can
+single-step with a ring buffer of the last 256 RIPs.
+
+It found the first bug in one run. Validate it by booting `vmlinux-baseline`:
+both kernels reach `smpboot: CPU 0 Converting physical 36 to logical package 0`
+and stall there — `kvmboot` writes no MP table, so anything past SMP bring-up
+needs real Firecracker.
+
+**Caveat when single-stepping:** KVM implements `KVM_GUESTDBG_SINGLESTEP` with
+`EFLAGS.TF`, so the guest's own `popf` in `secondary_startup_64` silently turns
+tracing off. A trace that just stops is not necessarily a hang.
+
+---
+
+## 4. Dead ends — **do not retry these**
+
+| Idea | Why it fails | Evidence |
+|---|---|---|
+| **CUSE to serve `/dev/kvm`** | `cuse_frontend_fops` in `fs/fuse/cuse.c` has **no `.mmap`**, and Firecracker must mmap the vcpu fd for `kvm_run`. CUSE also cannot return fds from an ioctl, but `KVM_CREATE_VM`/`KVM_CREATE_VCPU` both do. | kernel source |
+| **FS/GS segment-base rebasing** as a free MMU fast path | The base *is* added, but **any effective address in the kernel half faults regardless of the base** — the CPU will not wrap a high-half EA into the low half. | `scripts/probe-segrebase.c` |
+| **LA57 (5-level) rebase** | Neither test machine has `la57`; both report 48-bit VA. mmap above 2^48 fails. Cannot be assumed in cloud VMs. | `scripts/probe-primitives.c` §4 |
+| **Kernel module to map high-half addresses** | The kernel half is where the *host* kernel lives. Nothing can map guest kernel VAs there. | reasoning, not testable |
+| **glibc `setcontext` to enter the guest** | Restores only C-ABI registers and deliberately **zeroes RAX** to return 0; also skips RFLAGS/R10/R11. Silently discarded the value the VMM supplied to complete an `in`. Guest entry now restores the full register file in asm. | debugged from a wrong result |
+| **`sysenter` as a #UD probe** | On Intel it stays **legal in long mode** whenever `IA32_SYSENTER_CS` is non-zero (Linux sets it for compat), so it branches into the kernel instead of faulting. Use `ud2`. | crashed the test process |
+| **Reading guest console output from a userspace write to `/dev/console`** | printk reaches the 8250 by polling LSR, but the tty layer uses **interrupt-driven TX**, which never drains in this microVM. `/init` ran correctly and silently for four boot attempts. Log from guest userspace via **`/dev/kmsg`**. | `sleep 3` in `/init` shifted the halt timestamp while producing zero output |
+
+---
+
+## 5. The low-half kernel port
+
+`kernel/lowhalf.sh` + `kernel/lowhalf-head64.py` + `kernel/lowhalf.config`.
+
+### Layout
+| region | stock | kvmu | PGD slot |
+|---|---|---|---|
+| kernel text (`__START_KERNEL_map`) | `0xffffffff80000000` | `0x40000000` (1GB) | 0 |
+| modules | `0xffffffffc0000000` | `0x60000000`–`0x80000000` | 0 |
+| fixmap (`FIXADDR_TOP`) | `0xffffffffff7ff000` | `0xbf7ff000` (top of 2–3GB) | 0 |
+| cpu_entry_area | `0xfffffe0000000000` | `0xc0000000` (3–4GB) | 0 |
+| guest user (`TASK_SIZE`) | `0x00007ffffffff000` | `0x8000000000`–`0x0ffffffff000` | 1–31 |
+| direct map (`PAGE_OFFSET`) | `0xffff888000000000` | `0x100000000000` (16TB) | 32 |
+| vmalloc | `0xffffc90000000000` | `0x200000000000` (32TB) | 64 |
+| vmemmap | `0xffffea0000000000` | `0x300000000000` (48TB) | 96 |
+| vsyscall | `0xffffffffff600000` | *removed* (`X86_VSYSCALL_EMULATION=n`) | — |
+| espfix | `0xffffff0000000000` | *removed* (`X86_16BIT=n`) | — |
+
+Keeping text under 2GB is what allows `-mcmodel=kernel` (which assumes text in
+the **top** 2GB, i.e. negative addresses) to become `-mcmodel=small`.
+Kernel and userspace stay in **one** address space with a moved split point, so
+`copy_from_user` still works by plain dereference.
+
+The whole kernel-text side of the layout is squeezed into **PGD slot 0** because
+`-mcmodel=small` leaves no choice, and that slot is shared verbatim by every
+process. Guest userspace therefore starts at **512GB** — the first slot above it
+— which makes guest images **PIE-only** and makes the `mmap_min_addr` floor
+load-bearing rather than advisory (see bug 4 below).
+
+### Assumptions the port had to fix
+1. **`__phys_addr_nodebug` carry-flag trick** (`page_64.h`) — uses
+   `y = x - __START_KERNEL_map; x > y ?` to tell kernel-text from direct-map
+   addresses, which only works because the base is a huge *negative* constant.
+   With a small positive base it silently returns wrong physical addresses.
+   Replaced with an explicit range test.
+2. **`CONFIG_PVH`** — its statically built `init_top_pgt` places PGD entries with
+   `.org` at fixed slots. Relocation drops `L4_START_KERNEL` from **511 → 0**,
+   below `L4_PAGE_OFFSET` (273 → 32), and `.org` cannot rewind. Disabled; the
+   non-PVH path builds the top PGD at runtime and relocates cleanly.
+3. **`CONFIG_IA32_EMULATION`** — the 32-bit vDSO inherits `KBUILD_CFLAGS` and
+   upstream filters only `-mcmodel=kernel`, so our `-mcmodel=small` reaches
+   `cc1 -m32`, which rejects it. Disabled.
+4. **Five hard-coded "kernel owns the top slot" sites in `head64.c`** (lines 224,
+   229, 325, 535, plus the identity-mapping collision). The fatal one:
+
+   ```c
+   p = pgd + pgd_index(__START_KERNEL_map);      /* slot 0 for us */
+   ...
+   i = (physaddr >> PGDIR_SHIFT) % PTRS_PER_PGD; /* also 0 */
+   pgd[i + 0] = (pgdval_t)pud + pgtable_flags;   /* clobbers the kernel map */
+   ```
+   Stock those are slots 511 and 0 — distinct. Low-half, text at 1GB and the load
+   address at 16MB are both in the first 512GB. Fixed by reusing
+   `level3_kernel_pgt` on collision: identity needs PUD slot 0, the kernel
+   occupies PUD slot 1, so they coexist in one table. The duplicated `+1` entries
+   upstream are explicitly defensive against wraparound, so they are skipped when
+   they would collide.
+
+   Every replacement derives its index from `__START_KERNEL_map` and reduces to
+   the upstream constant on a stock layout.
+
+Encouraging: `L3_START_KERNEL = pud_index(0x40000000)` = 1 relocates *by itself* —
+`level2_kernel_pgt` lands at PUD slot 1 covering 1–2GB, exactly where text lives.
+
+### The four bugs that stood between "relocates" and "boots"
+
+**1. `-mcmodel=small` silently moved the stack-protector canary to `%fs`.**
+The triple fault with no output. GCC picks the canary's segment from the *code
+model* — `CM_KERNEL` implies `%gs`, everything else implies `%fs` (the glibc TLS
+convention) — and `arch/x86/Makefile` never states this for x86-64, it relies on
+the default. So every one of ~8000 canary loads became `mov %fs:0x28,%rax` while
+`head_64.S` only ever loads `MSR_GS_BASE`. First canary read dereferenced linear
+address `0x28` and the CPU triple-faulted in `set_intr_gate`, long before any
+console existed. Fix: pin it back with
+`-mstack-protector-guard-reg=gs -mstack-protector-guard-offset=40`.
+*Check after any rebuild:* `objdump -d vmlinux | grep -c 'mov *%fs:0x28'` must be 0.
+
+**2. The fixmap is the one kernel region with no relocatable base.**
+It hangs off `VSYSCALL_ADDR` (`0xffffffffff600000`), which is ABI and cannot
+move, so `dmi_setup` faulted on `0xffffffffff200000`. But head_64.S links
+`level2_fixmap_pgt` into `level3_kernel_pgt[pud_index(__START_KERNEL_map) + 1]`,
+so the fixmap's real home is "the PUD slot above kernel text". Redefining
+`FIXADDR_TOP` that way keeps `pmd_index(FIXADDR_TOP) == FIXMAP_PMD_TOP == 507`
+and still evaluates to the upstream constant on a stock layout.
+`CPU_ENTRY_AREA_BASE` got the next slot up (it shares kernel text's PGD entry,
+which `set_pte_vaddr()` requires to already exist).
+
+**3. `CONFIG_EXPERT` was why vsyscall "refused to turn off".**
+Both `X86_VSYSCALL_EMULATION` and `X86_16BIT` are `bool "..." if EXPERT`, so
+without `CONFIG_EXPERT=y` they silently revert under `make olddefconfig`. This
+matters beyond the vsyscall page itself: `VSYSCALL_PAGE` is computed as
+`(FIXADDR_TOP - VSYSCALL_ADDR) >> PAGE_SHIFT`, which poisons the whole fixmap
+enum once `FIXADDR_TOP` is a low-half address. Dropping `X86_16BIT` also removes
+`X86_ESPFIX64`, which claims PGD slot -2 for itself.
+*Also do not set `CONFIG_LEGACY_VSYSCALL_NONE`* — it is a choice **under**
+`X86_VSYSCALL_EMULATION`, so selecting it turns the emulation back on. That was
+the original mistake.
+
+**4. `KERNEL_PGD_BOUNDARY`, and why the mmap floor is a correctness invariant.**
+`pgd_ctor()` seeds every new process page table with one *contiguous* run of PGD
+slots starting at `pgd_index(PAGE_OFFSET)`. Upstream that is safe because kernel
+text sits above the direct map. Here `-mcmodel=small` forces text into PGD slot
+**0**, far below the direct map at 16TB, so the upstream range would leave every
+process without a mapping for the kernel it is about to trap into. Start the
+clone at whichever region comes first.
+
+That makes PGD slot 0 — kernel text, fixmap, cpu_entry_area, in a
+`level3_kernel_pgt` that **every process shares** — and so a user mapping below
+512GB installs itself in the shared table and is freed by `free_pgtables()` when
+that process exits, taking the kernel's page tables with it. Upstream treats
+`mmap_min_addr` as hardening and lets `CAP_SYS_RAWIO` through; here it is a
+correctness invariant, so `cap_mmap_addr()` is patched to have no override.
+Observed before the fix, from the one non-PIE `ET_EXEC` the kernel carries
+internally:
+```
+bpfilter_umh[124]: segfault at 4018c0 ip 00000000004018c0
+BUG: non-zero pgtables_bytes on freeing mm: -8192
+reboot: System halted
+```
+`CONFIG_BPFILTER` is now off, but the `cap_mmap_addr()` patch is the real fix —
+any privileged guest process could otherwise do the same thing.
+
+---
+
+## 6. WHERE WE ARE RIGHT NOW
+
+**Unmodified Firecracker runs on kvmu and boots the guest into kernel C code.**
+The remaining work is guest bring-up debugging, not architecture.
+
+```
+bare metal (no nested virt exposed to the guest)
+└── ordinary cloud VM          <- no /dev/kvm, unprivileged
+    └── kvmu                   <- our userspace "KVM"
+        └── Firecracker        <- unmodified, recompiled against the facade
+            └── microVM        <- reaches x86_64_start_kernel   ******** WE ARE HERE
+```
+
+| piece | state |
+|---|---|
+| low-half guest kernel | **boots to PID 1** on real KVM |
+| direct execution + trap-and-emulate | **working** |
+| shadow MMU | **working**, drives a real kernel's demand paging |
+| MMIO exits | **working** |
+| exception reflection + `iret` | **working** — a real Linux #PF handler ran under it |
+| interrupt injection, LAPIC/PIT/PIC/IOAPIC | **working**, all in-kernel |
+| KVM object model + `[patch]` facade | **working** — FC starts a microVM |
+| **guest boot past FPU xstate init** | **blocked** — see below |
+| `irqfd`/`ioeventfd` pumping | registration only, no poller |
+| guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
+| PKU isolation | not started — bring-up only, not for untrusted guests |
+
+### Next step
+The guest halts in `early_fixup_exception` after a `WARN()` in FPU xstate init,
+with nothing on the console because the fault precedes `parse_early_param()`.
+In order:
+
+1. **Make the CPUID story self-consistent.** `set_cpuid2` is currently a **no-op**
+   in the facade, so the guest sees kvmu's `default_cpuid()` and *not* the table
+   Firecracker normalises — they can disagree silently. Either apply
+   Firecracker's table to the vCPU, or make `get_supported_cpuid` and
+   `default_cpuid` provably the same thing. Then work out why
+   `paranoid_xstate_size_valid` runs at all when leaf 1 ECX omits XSAVE.
+2. **Get early output.** `earlyprintk` is not up yet at the point of failure, so
+   the fastest instrument is `KVMU_DEBUG=1` (traces every serviced fault,
+   injected vector and exit) plus `scripts/kvmboot.c` single-stepping, which is
+   what cracked the original silent triple-fault.
+3. Expect more first-contact instructions, as in §3. The pattern is established:
+   each one is a small, well-understood addition to `decode.rs` plus an emulation
+   arm.
+4. Then `irqfd`/`ioeventfd` pumping and a timer thread calling `advance_clock()`,
+   which is what virtio and the guest's timebase will need.
+
+Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
+prerequisites it documents: the build deps (`libclang-dev`, `cmake`,
+`libseccomp-dev`) and `sudo sysctl -w vm.mmap_min_addr=4096`.
+
+---
+
+### Two entry-path bugs the shadow MMU exposed
+
+Both were invisible without paging, because the guest previously ran unpaged in
+the arena and could never fault on entry.
+
+**1. `on_signal` gated on `arena.contains(rip)`.** Under paging the guest's RIP
+is in the *shadow window*, not the arena, so every guest fault was declined,
+`SIG_DFL` restored, and the process killed. The gate now also accepts RIP in the
+shadow window, and RIP inside the entry trampoline *provided the faulting
+address is a guest address* — which preserves the original point of the gate,
+that a genuine host bug must still crash us instead of being absorbed.
+
+**2. `on_trap` unconditionally did `self.regs.load_from(uc)`.** That is right for
+a trap in guest code, but `kvmu_guest_enter` pushes the guest RIP onto the
+*guest* stack, which under demand paging may not be shadowed yet. On that fault
+the ucontext holds trampoline state, so the capture overwrote `self.regs.rip`
+with the address of the faulting `pushq`. On resume:
+
+```
+pushq 128(%rdi)   ; pushes self.regs.rip -- now the address of this instruction
+movq  40(%rdi), %rdi
+ret               ; pops it straight back into RIP
+```
+
+RSP is decremented then incremented, so it never moves and the page is already
+mapped: a two-instruction infinite loop that **never faults again**. It showed up
+as a silent hang at 100% CPU with exactly one fault logged. Faults inside the
+trampoline now service the page without touching either register file.
+
+## 7. Roadmap
+
+1. ~~**Shadow MMU**~~ — **done** (§3).
+2. ~~**MMIO exits**~~ — **done** (§3).
+3. ~~**Exception reflection + interrupt injection**~~ — **done** (§3).
+4. ~~**Segment bases**~~ — **done** (§3) for GS. FS is tracked but not applied;
+   guest userspace will need it, along with restoring host FS in asm at the top
+   of the signal handler.
+5. ~~**irqchip**~~ — LAPIC, PIT, 8259 PIC and I/O APIC all **done** (§3), all
+   in-kernel. Remaining from this item: `irqfd`/`ioeventfd`, which are thin over
+   `raise_gsi()` once the ABI exists.
+6. **KVM ABI** — object model, capability gate and run-loop semantics **done**
+   (§3). Remaining: `kvm_bindings` type translation and the state
+   getters/setters snapshotting needs.
+7. ~~**Firecracker integration**~~ — **done** (§3). `crates/kvm-ioctls-kvmu/`,
+   swapped in with a Cargo `[patch]`; Firecracker's source is untouched. (seccomp-user-notify, returning a **memfd** from
+   `KVM_CREATE_VCPU` so the kernel serves the `kvm_run` mmap natively, is the
+   fallback for a truly unmodified binary.)
+
+   **Constraint the shadow MMU adds:** guest RAM must be **file-backed and
+   shared** (a `memfd`), because shadowing aliases each frame at a second
+   address and private anonymous memory cannot be aliased. The integration layer
+   has to arrange that when the VMM registers its memory slots.
+8. **PKU isolation** — `pku`/`ospke` are present. Both guest kernel and guest
+   userspace run in ring 3, so the U/S bit can no longer separate them; one
+   `wrpkru` (~20 cycles, no TLB flush) restores the boundary. **Until this
+   exists, the guest is not isolated — bring-up only, not for untrusted code.**
+
+---
+
+## 8. Environment & how to reproduce
+
+```bash
+cargo test --release                    # 20 tests
+cargo run --release --bin kvmu-demo     # native guest execution demo
+
+scripts/make-test-vm.sh                 # KVM VM, nested virt OFF -> no /dev/kvm
+scripts/probe-primitives.c              # the four interception mechanisms
+scripts/probe-segrebase.c               # the segment-base dead end
+scripts/fc-boot.sh                      # Firecracker boot via HTTP API
+scripts/fc-tryboot.sh <vmlinux> <tag>   # boot a kernel, dump serial log
+
+# guest-kernel bring-up
+gcc -O2 -o $KVMU_DIR/kvmboot scripts/kvmboot.c
+$KVMU_DIR/kvmboot <vmlinux> [-t]        # -t = single-step + RIP ring buffer
+scripts/make-initramfs.sh                      # PIE (Alpine) initramfs
+scripts/fc-tryboot-initrd.sh <vmlinux> <initramfs> <tag>   # boot all the way to PID 1
+```
+
+Kernel work (large; lives **outside** the repo, in `$KVMU_DIR`, default
+`~/.cache/kvmu-kernel` — deliberately not `/tmp`, see §9):
+```bash
+docker build -t kvmu-kbuild kernel/     # host lacks bison/flex/libelf & sudo
+# source: linux-6.1.tar.xz from cdn.kernel.org
+# config: s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.10/x86_64/vmlinux-6.1.102.config
+kernel/lowhalf.sh $KVMU_DIR/linux-6.1
+python3 kernel/lowhalf-head64.py .../arch/x86/kernel/head64.c
+cat kernel/lowhalf.config >> .config && make olddefconfig && make -j16 vmlinux
+```
+
+`lowhalf.sh` is idempotent-by-failure: every patch asserts on its search string
+and aborts if the kernel source has drifted. Run it exactly once on a clean tree.
+
+Artifacts in `$KVMU_DIR`: `vmlinux-lowhalf-boots` (boots to PID 1) and
+`initramfs.cpio.gz`. A stock `vmlinux-baseline` is worth rebuilding as a
+reference whenever the low-half image misbehaves — build it from `fc-6.1.config`
+with none of the `kernel/` patches applied.
+
+---
+
+## 9. Gotchas worth remembering
+
+* **`SIGSYS` from SUD is a trap, not a fault** — `syscall` already advanced RIP
+  (return address in RCX). Do **not** skip forward. The `SIGSEGV`
+  privileged-instruction path is the opposite: RIP still points at the
+  instruction. Getting this backwards jumps mid-instruction.
+* **A signal handler running with a guest FS base must restore FS via
+  RIP-relative asm before touching libc** — TLS lives in FS, so the handler
+  double-faults otherwise.
+* **Firecracker enters the guest already in 64-bit long mode** with page tables
+  at `0x9000`/`0xa000`/`0xb000`. No real mode, no BIOS, no 16/32-bit bring-up to
+  emulate. Legacy PIO is only the 8250 UART at `0x3f8` and i8042 at `0x60`.
+* **Firecracker treats `Hlt` and `Shutdown` exits as errors** — real KVM parks a
+  halted vCPU internally, so kvmu must too.
+* Firecracker's JSON config requires a `drives` key even when empty.
+* The build container's `sh` is dash — **no `time` builtin** (silently ate a build).
+* Container-created files are root-owned on the host; run edits inside the container.
+* **Kernel artifacts must not live in `/tmp`.** A reboot wiped the entire build
+  tree, the booting `vmlinux`, and every serial log mid-project. They now live in
+  `$KVMU_DIR` (default `~/.cache/kvmu-kernel`); the scripts honour that variable.
+  The loss cost nothing in the end only because `kernel/` reproduces everything
+  from a pristine tarball — which is the real reason to keep it that way.
+* **`-mcmodel` silently changes the stack-protector segment.** GCC picks `%gs`
+  for `CM_KERNEL` and `%fs` otherwise, and arch/x86/Makefile never states it for
+  x86-64. Any change to the kernel's code model must re-pin it.
+* **A signal handler must not assume the trapped context is the guest's.** A
+  fault taken inside `kvmu_guest_enter` carries trampoline state, not guest
+  state; capturing it into `Vcpu::regs` corrupts the register file (§6).
+* **`mmap` is signal-handler safe; the Rust heap is not.** The shadow-MMU fill
+  path is deliberately allocation-free for this reason.

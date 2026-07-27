@@ -1,0 +1,14 @@
+[package]
+name = "kvmu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Userspace KVM emulation: a /dev/kvm-shaped hypervisor backed by software CPU execution"
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }
+
+[[bin]]
+name = "kvmu-demo"
+path = "src/bin/demo.rs"

@@ -1,0 +1,14 @@
+/home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/deps/thiserror-5154a4eed3cc0038.d: /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/lib.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/aserror.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/display.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/var.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/private.rs /home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/build/thiserror-d182595700264bbb/out/private.rs
+
+/home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/deps/libthiserror-5154a4eed3cc0038.rlib: /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/lib.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/aserror.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/display.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/var.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/private.rs /home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/build/thiserror-d182595700264bbb/out/private.rs
+
+/home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/deps/libthiserror-5154a4eed3cc0038.rmeta: /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/lib.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/aserror.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/display.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/var.rs /home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/private.rs /home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/build/thiserror-d182595700264bbb/out/private.rs
+
+/home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/lib.rs:
+/home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/aserror.rs:
+/home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/display.rs:
+/home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/var.rs:
+/home/machine/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.19/src/private.rs:
+/home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/build/thiserror-d182595700264bbb/out/private.rs:
+
+# env-dep:OUT_DIR=/home/machine/projects/kvm-in-docker/target/x86_64-unknown-linux-gnu/release/build/thiserror-d182595700264bbb/out

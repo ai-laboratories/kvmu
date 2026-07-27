@@ -1,0 +1,12 @@
+[package]
+name = "kvm-ioctls"
+version = "0.23.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A kvm-ioctls-shaped facade over kvmu, so an unmodified Firecracker can run without /dev/kvm"
+
+[dependencies]
+kvmu = { path = "../kvmu" }
+kvm-bindings = { version = "0.13.0", features = ["fam-wrappers", "serde"] }
+vmm-sys-util = "0.14"
+libc = "0.2"

@@ -1,0 +1,2027 @@
+//! Direct-execution vCPU.
+//!
+//! # How this differs from an emulator
+//!
+//! Guest instructions are not interpreted. They are executed by the real CPU, in
+//! ring 3, at full speed. Only instructions the hardware *refuses* to run in
+//! ring 3 ever reach us, and it delivers those as signals:
+//!
+//! | guest action                     | host mechanism            | signal   |
+//! |----------------------------------|---------------------------|----------|
+//! | `hlt`, `in`/`out`, `mov %cr*`, `wrmsr`, `cli`, `swapgs`, ... | #GP at CPL 3 | `SIGSEGV` |
+//! | `cpuid`                          | Intel CPUID faulting      | `SIGSEGV` |
+//! | guest-userspace `syscall`        | Syscall User Dispatch     | `SIGSYS`  |
+//! | access to an unmapped guest page | host page fault           | `SIGSEGV` |
+//!
+//! All four were measured working on stock Linux from unprivileged userspace --
+//! no kernel module, no `/dev/kvm`, no nested-virt flag. That is what makes this
+//! runnable inside an ordinary cloud VM.
+//!
+//! # Entering and leaving the guest
+//!
+//! `run()` saves the host register state with `getcontext`, then `setcontext`s
+//! into the guest. A trap lands in [`on_signal`] with the guest's full register
+//! file in the `ucontext`. From there we either
+//!
+//!  * emulate the instruction, patch the `ucontext`, and return -- `sigreturn`
+//!    resumes the guest, having never left the kernel's signal path; or
+//!  * copy the saved host context over the `ucontext` and return, so `sigreturn`
+//!    lands back in `run()` just after `getcontext`, producing a VMM exit.
+//!
+//! The second path is the software equivalent of a VM exit.
+
+use std::cell::Cell;
+use std::os::raw::{c_int, c_void};
+
+use crate::decode::{decode, Insn, Port};
+use crate::exit::{Exit, IoDir};
+
+extern "C" {
+    fn getcontext(ucp: *mut libc::ucontext_t) -> c_int;
+    fn setcontext(ucp: *const libc::ucontext_t) -> c_int;
+}
+
+/// Signal used to pull a vCPU out of guest execution so a pending interrupt can
+/// be delivered. This is the same trick real VMMs use to force a VM exit: raise
+/// the interrupt, then kick the thread. If it lands while the vCPU is in host
+/// code it is harmless -- the interrupt is delivered at the next guest entry.
+pub const KICK_SIGNAL: c_int = libc::SIGUSR1;
+
+const ARCH_SET_GS: c_int = 0x1001;
+const ARCH_SET_CPUID: c_int = 0x1012;
+
+/// Segment-base MSRs. x86-64 Linux reaches every per-CPU variable through
+/// `%gs`, so these are not optional for a real guest kernel.
+const MSR_FS_BASE: u32 = 0xc000_0100;
+const MSR_GS_BASE: u32 = 0xc000_0101;
+const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+const MSR_EFER: u32 = 0xc000_0080;
+extern "C" {
+    fn arch_prctl(code: c_int, addr: libc::c_ulong) -> c_int;
+}
+
+// Guest entry.
+//
+// glibc's `setcontext` cannot be used to enter the guest: it restores only the
+// subset of registers the C ABI cares about, and deliberately zeroes RAX to
+// return 0 (it also skips RFLAGS, R10 and R11). Entering a guest that way
+// silently corrupts its register file -- in particular it discards the value the
+// VMM just supplied to complete an `in`. Guest entry must restore *everything*,
+// so we do it by hand.
+//
+// The final `pushq`/`ret` places the guest RIP on the guest stack, which writes
+// 8 bytes below the guest's RSP. That is safe for a guest kernel, which x86-64
+// Linux builds with `-mno-red-zone` precisely because interrupt delivery
+// clobbers that region. Guest userspace, which may use the red zone, runs in a
+// separate address space and is entered by `sigreturn` instead.
+core::arch::global_asm!(
+    ".globl kvmu_guest_enter",
+    ".hidden kvmu_guest_enter",
+    "kvmu_guest_enter:",
+    "pushq 136(%rdi)", // guest RFLAGS via the host stack...
+    "popfq",           // ...loaded before any flag-setting work
+    "movq 0(%rdi), %rax",
+    "movq 8(%rdi), %rbx",
+    "movq 16(%rdi), %rcx",
+    "movq 24(%rdi), %rdx",
+    "movq 32(%rdi), %rsi",
+    "movq 48(%rdi), %rbp",
+    "movq 64(%rdi), %r8",
+    "movq 72(%rdi), %r9",
+    "movq 80(%rdi), %r10",
+    "movq 88(%rdi), %r11",
+    "movq 96(%rdi), %r12",
+    "movq 104(%rdi), %r13",
+    "movq 112(%rdi), %r14",
+    "movq 120(%rdi), %r15",
+    "movq 56(%rdi), %rsp",  // switch to the guest stack
+    "pushq 128(%rdi)",      // guest RIP becomes the return address
+    "movq 40(%rdi), %rdi",  // RDI last: it held the pointer
+    "ret",                  // "vmenter"
+    ".globl kvmu_guest_enter_end",
+    ".hidden kvmu_guest_enter_end",
+    "kvmu_guest_enter_end:",
+    options(att_syntax)
+);
+
+// Signal entry.
+//
+// The guest can zero the host's FS base without ever trapping: `mov %eax,%fs`
+// with a **null selector** is legal at CPL 3, so it executes natively and clears
+// FS_BASE. Linux's `secondary_startup_64` does exactly that. Rust's
+// `thread_local!` is FS-relative, so the first line of a Rust handler would then
+// dereference `%fs:-0xa8` against a zero base and die -- taking the process with
+// it, because a fault inside a signal handler is fatal.
+//
+// The real handler is therefore entered through this trampoline, which restores
+// the host FS base before any Rust code runs. `arch_prctl` is used rather than
+// `wrfsbase` because the latter needs CR4.FSGSBASE, which is not guaranteed on
+// every target host.
+//
+// The value it restores lives at the base of **this thread's alternate signal
+// stack**, found by masking RSP. That is deliberate: the FS base is per-thread,
+// and a global would have one thread restoring another's (cargo's concurrent
+// tests catch this immediately). A magic word guards against the case where a
+// signal somehow arrives on a thread with no alternate stack, so a wrong value
+// is never installed.
+core::arch::global_asm!(
+    ".globl kvmu_signal_trampoline",
+    ".hidden kvmu_signal_trampoline",
+    "kvmu_signal_trampoline:",
+    "pushq %rdi",                          // sig
+    "pushq %rsi",                          // siginfo
+    "pushq %rdx",                          // ucontext
+    "movq %rsp, %rax",
+    "andq $-0x100000, %rax",               // base of the 1MB-aligned alt stack
+    "cmpl $0x6b766d75, (%rax)",            // "kvmu"
+    "jne 2f",
+    "movq 8(%rax), %rsi",                  // saved host FS base
+    "movl $0x1002, %edi",                  // ARCH_SET_FS
+    "movl $158, %eax",                     // __NR_arch_prctl
+    "syscall",
+    "2:",
+    "popq %rdx",
+    "popq %rsi",
+    "popq %rdi",
+    "jmp {handler}",                       // tail call, frame untouched
+    handler = sym on_signal,
+    options(att_syntax)
+);
+
+/// Size and alignment of the alternate signal stack. The alignment is what lets
+/// the trampoline find the stack's base from RSP alone.
+const ALT_STACK_SIZE: usize = 1 << 20;
+/// Marks a genuine kvmu alternate stack.
+const ALT_STACK_MAGIC: u32 = 0x6b76_6d75; // "kvmu"
+
+const ARCH_GET_FS: c_int = 0x1003;
+
+extern "C" {
+    fn kvmu_signal_trampoline();
+    /// Load a full guest register file and begin executing guest code.
+    /// Never returns: control comes back only through a trap.
+    fn kvmu_guest_enter(regs: *const Regs) -> !;
+    /// One past the last byte of [`kvmu_guest_enter`], so the signal handler can
+    /// recognise a fault taken inside the entry sequence itself.
+    fn kvmu_guest_enter_end();
+}
+
+/// What a host page fault turned out to be.
+enum FaultOutcome {
+    /// Not an access to the shadow window; the caller should keep looking.
+    NotOurs,
+    /// A shadow mapping was installed; re-run the faulting instruction.
+    Filled,
+    /// The fault was vectored into the guest's own handler; resume there.
+    Injected,
+    /// An in-kernel device serviced the access; RIP has advanced, resume.
+    Emulated,
+    /// The guest cannot continue without the VMM.
+    Exit(Exit),
+}
+
+const RFLAGS_IF: u64 = 1 << 9;
+const RFLAGS_TF: u64 = 1 << 8;
+const RFLAGS_NT: u64 = 1 << 14;
+const RFLAGS_RF: u64 = 1 << 16;
+/// CF PF AF ZF SF OF DF -- the flags ring 3 can actually set. IF and IOPL are
+/// the host's and must not be taken from a guest-supplied RFLAGS image.
+const RFLAGS_GUEST_SETTABLE: u64 = 0x8d5;
+
+/// A shareable interrupt line into a vCPU.
+///
+/// Cloned to whoever raises interrupts -- a timer thread, an irqchip, or the
+/// VMM -- so the pending set can be updated from another thread while the vCPU
+/// is executing guest code. It is a lock-free bitmap because it is also read
+/// from the signal handler, where taking a lock could deadlock.
+#[derive(Clone, Default)]
+pub struct IrqLine(std::sync::Arc<IrqState>);
+
+#[derive(Default)]
+struct IrqState {
+    /// One bit per interrupt vector, 256 in total.
+    pending: [std::sync::atomic::AtomicU64; 4],
+}
+
+impl IrqLine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark `vector` as pending. Safe to call from any thread at any time.
+    pub fn raise(&self, vector: u8) {
+        let (w, b) = (vector as usize / 64, vector as usize % 64);
+        self.0.pending[w].fetch_or(1u64 << b, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Highest pending vector, which is the one a real LAPIC would deliver
+    /// first: on x86 a numerically higher vector has higher priority.
+    pub fn highest(&self) -> Option<u8> {
+        for w in (0..4).rev() {
+            let v = self.0.pending[w].load(std::sync::atomic::Ordering::Acquire);
+            if v != 0 {
+                return Some((w * 64 + (63 - v.leading_zeros() as usize)) as u8);
+            }
+        }
+        None
+    }
+
+    fn clear(&self, vector: u8) {
+        let (w, b) = (vector as usize / 64, vector as usize % 64);
+        self.0.pending[w].fetch_and(!(1u64 << b), std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for IrqLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IrqLine(highest={:?})", self.highest())
+    }
+}
+
+/// Why an exception could not be delivered to the guest. Each of these means the
+/// guest is in a state a real CPU would escalate to #DF and then a triple fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InjectError {
+    #[error("no IDT gate for vector {0}")]
+    NoGate(u8),
+    #[error("IDT gate for vector {0} is not present")]
+    NotPresent(u8),
+    #[error("vector {0} uses an IST stack, which needs the TSS")]
+    IstUnsupported(u8),
+    #[error("guest linear address {0:#x} is not mapped")]
+    Unmapped(u64),
+}
+
+/// Which in-kernel device an MMIO access landed on.
+#[derive(Debug, Clone, Copy)]
+enum Device {
+    Lapic,
+    IoApic,
+}
+
+/// Mask a value to `size` bytes.
+fn truncate(v: u64, size: u8) -> u64 {
+    match size {
+        1 => v & 0xff,
+        2 => v & 0xffff,
+        4 => v & 0xffff_ffff,
+        _ => v,
+    }
+}
+
+/// Sign-extend the low `size` bytes of `v` to 64 bits.
+fn sign_extend(v: u64, size: u8) -> u64 {
+    match size {
+        1 => v as u8 as i8 as i64 as u64,
+        2 => v as u16 as i16 as i64 as u64,
+        4 => v as u32 as i32 as i64 as u64,
+        _ => v,
+    }
+}
+
+/// True if `rip` is inside the guest-entry trampoline.
+///
+/// This matters because `kvmu_guest_enter` pushes the guest RIP onto the
+/// **guest** stack, and under demand paging that page may not be shadowed yet.
+/// The resulting fault belongs to the guest even though RIP is in our own asm.
+fn in_entry_trampoline(rip: u64) -> bool {
+    let start = kvmu_guest_enter as *const () as u64;
+    let end = kvmu_guest_enter_end as *const () as u64;
+    rip >= start && rip < end
+}
+
+/// Guest general-purpose register file plus RIP and RFLAGS.
+///
+/// `repr(C)` with this exact field order is load-bearing: `kvmu_guest_enter`
+/// addresses these fields by hard-coded byte offset.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Regs {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+}
+
+macro_rules! greg_map {
+    ($($field:ident => $reg:ident),* $(,)?) => {
+        impl Regs {
+            /// Pull the guest register file out of a signal `ucontext`.
+            fn load_from(&mut self, uc: &libc::ucontext_t) {
+                $( self.$field = uc.uc_mcontext.gregs[libc::$reg as usize] as u64; )*
+            }
+            /// Push the register file into a `ucontext` so `sigreturn` applies it.
+            fn store_to(&self, uc: &mut libc::ucontext_t) {
+                $( uc.uc_mcontext.gregs[libc::$reg as usize] = self.$field as libc::greg_t; )*
+            }
+        }
+    };
+}
+
+greg_map! {
+    rax => REG_RAX, rbx => REG_RBX, rcx => REG_RCX, rdx => REG_RDX,
+    rsi => REG_RSI, rdi => REG_RDI, rbp => REG_RBP, rsp => REG_RSP,
+    r8  => REG_R8,  r9  => REG_R9,  r10 => REG_R10, r11 => REG_R11,
+    r12 => REG_R12, r13 => REG_R13, r14 => REG_R14, r15 => REG_R15,
+    rip => REG_RIP, rflags => REG_EFL,
+}
+
+/// The byte offsets baked into `kvmu_guest_enter`. If a field is reordered or
+/// the layout changes, this fails to compile rather than corrupting the guest.
+const _: () = {
+    macro_rules! check {
+        ($($field:ident == $off:expr),* $(,)?) => {$(
+            assert!(std::mem::offset_of!(Regs, $field) == $off);
+        )*};
+    }
+    check! {
+        rax == 0, rbx == 8, rcx == 16, rdx == 24, rsi == 32, rdi == 40,
+        rbp == 48, rsp == 56, r8 == 64, r9 == 72, r10 == 80, r11 == 88,
+        r12 == 96, r13 == 104, r14 == 112, r15 == 120, rip == 128, rflags == 136,
+    }
+};
+
+impl Regs {
+    fn get(&self, n: u8) -> u64 {
+        match n {
+            0 => self.rax, 1 => self.rcx, 2 => self.rdx, 3 => self.rbx,
+            4 => self.rsp, 5 => self.rbp, 6 => self.rsi, 7 => self.rdi,
+            8 => self.r8, 9 => self.r9, 10 => self.r10, 11 => self.r11,
+            12 => self.r12, 13 => self.r13, 14 => self.r14, _ => self.r15,
+        }
+    }
+    fn set(&mut self, n: u8, v: u64) {
+        match n {
+            0 => self.rax = v, 1 => self.rcx = v, 2 => self.rdx = v, 3 => self.rbx = v,
+            4 => self.rsp = v, 5 => self.rbp = v, 6 => self.rsi = v, 7 => self.rdi = v,
+            8 => self.r8 = v, 9 => self.r9 = v, 10 => self.r10 = v, 11 => self.r11 = v,
+            12 => self.r12 = v, 13 => self.r13 = v, 14 => self.r14 = v, _ => self.r15 = v,
+        }
+    }
+}
+
+/// Guest system state we maintain in software because the hardware copy belongs
+/// to the host kernel and is not ours to change.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Sregs {
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    /// XCR0. Only x87 state is claimed, matching a CPUID that does not
+    /// advertise XSAVE.
+    pub xcr0: u64,
+    pub gdt_base: u64,
+    pub gdt_limit: u16,
+    pub idt_base: u64,
+    pub idt_limit: u16,
+    /// Guest segment bases.
+    ///
+    /// `gs_base` is programmed into the **real** GS base while the guest runs:
+    /// host userspace does not use GS (measured: host GS base is 0, glibc keeps
+    /// its TLS in FS), so the guest can have the register outright and
+    /// `%gs:offset` executes natively at full speed.
+    ///
+    /// `fs_base` is *tracked but not applied*, because FS is where the host's
+    /// own TLS lives and the signal handler would fault on its first libc call.
+    /// Applying it needs the handler to restore host FS in asm before any Rust
+    /// runs; guest userspace is not wired up yet, so it is not needed to boot.
+    pub fs_base: u64,
+    pub gs_base: u64,
+    /// The other half of `swapgs`.
+    pub kernel_gs_base: u64,
+    /// Guest CS/SS selectors. The guest actually executes with the *host's*
+    /// segments, so these are not loaded into the CPU -- they exist because
+    /// exception delivery has to push them onto the guest stack, and the guest's
+    /// own handlers read `cs & 3` to tell a kernel fault from a user one.
+    pub cs: u16,
+    pub ss: u16,
+    pub ds: u16,
+    pub es: u16,
+    pub fs: u16,
+    pub gs: u16,
+    /// Guest view of the interrupt flag. The real RFLAGS.IF belongs to the host,
+    /// so `cli`/`sti` are virtualised here.
+    pub interrupts_enabled: bool,
+}
+
+/// A CPUID leaf result. Supplying these in software is what stops the guest from
+/// seeing the host's real CPU model.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuidEntry {
+    pub function: u32,
+    pub index: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+/// Pending completion of an `in` instruction, mirroring KVM's protocol where
+/// the VMM supplies the value after the exit.
+#[derive(Debug, Clone, Copy)]
+struct PendingIoIn {
+    size: u8,
+}
+
+/// The region of host address space in which guest code runs.
+///
+/// Anything faulting outside this range is a bug in *our* process, not a guest
+/// trap, and must not be silently swallowed by the signal handler.
+#[derive(Debug)]
+pub struct Arena {
+    base: u64,
+    len: usize,
+    ptr: *mut u8,
+}
+
+impl Arena {
+    /// Map a guest arena at a fixed host address.
+    ///
+    /// The base is chosen high enough to avoid the host heap and libraries but
+    /// below 2^47, since (as measured) ordinary x86-64 Linux userspace cannot
+    /// map above that without 5-level paging.
+    pub fn new(base: u64, len: usize) -> std::io::Result<Self> {
+        // SAFETY: MAP_FIXED_NOREPLACE fails rather than clobbering an existing
+        // mapping, so this cannot silently unmap host memory.
+        let ptr = unsafe {
+            libc::mmap(
+                base as *mut c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        if ptr as u64 != base {
+            // SAFETY: the kernel just gave us this mapping.
+            unsafe { libc::munmap(ptr, len) };
+            return Err(std::io::Error::other("arena moved from requested base"));
+        }
+        Ok(Self { base, len, ptr: ptr as *mut u8 })
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline]
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.base && addr - self.base < self.len as u64
+    }
+
+    /// Copy bytes into the arena at `offset`.
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.len, "write past end of arena");
+        // SAFETY: bounds asserted; the arena is a live private mapping we own.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len()) };
+    }
+
+    /// Read up to `n` bytes at a host address inside the arena.
+    fn peek(&self, addr: u64, out: &mut [u8]) -> usize {
+        if !self.contains(addr) {
+            return 0;
+        }
+        let avail = (self.len as u64 - (addr - self.base)) as usize;
+        let n = out.len().min(avail);
+        // SAFETY: `addr` is inside the arena and `n` is clamped to the remaining
+        // length, so the source range lies within our mapping.
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), n) };
+        n
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: we own this mapping and it is still live.
+        unsafe { libc::munmap(self.ptr as *mut c_void, self.len) };
+    }
+}
+
+thread_local! {
+    /// Whether this thread has the alternate signal stack installed.
+    ///
+    /// `sigaltstack` is **per-thread**, but `sigaction` is process-wide. A vCPU
+    /// created on one thread and run on another therefore has handlers but no
+    /// stack to run them on -- and the first guest fault taken on a guest stack
+    /// that is not yet shadowed makes the handler fault too, which kills the
+    /// process outright without ever entering `on_signal`.
+    ///
+    /// Firecracker does exactly that: it creates vCPUs on the main thread and
+    /// then moves each to its own thread.
+    static ALT_STACK: Cell<bool> = const { Cell::new(false) };
+
+    /// Points at the vCPU currently executing guest code on this thread.
+    /// Set before entering the guest and cleared on exit, so the signal handler
+    /// can find its vCPU. Reading an already-initialised thread-local from a
+    /// handler is not formally async-signal-safe, but the slot is written before
+    /// any guest instruction can run, so no lazy initialisation happens here.
+    static CURRENT: Cell<*mut Vcpu> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+pub struct Vcpu {
+    pub regs: Regs,
+    pub sregs: Sregs,
+    pub cpuid: Vec<CpuidEntry>,
+    pub msrs: std::collections::HashMap<u32, u64>,
+    pub arena: Arena,
+    /// Guest physical memory. Only consulted once an MMU is attached; without
+    /// one the guest runs flat in the arena.
+    pub mem: crate::mem::GuestMemory,
+    /// Counts instructions we had to emulate. The ratio of this to wall-clock
+    /// work is the headline number for a direct-execution design.
+    pub emulated_insns: u64,
+    /// Counts shadow page-table fills. Every one is a host `SIGSEGV` plus a
+    /// guest page-table walk, so this is the cost of paging under this design.
+    pub shadow_fills: u64,
+    /// Counts exceptions vectored into the guest's own IDT.
+    pub injected_exceptions: u64,
+    /// Counts asynchronous interrupts vectored into the guest.
+    pub injected_interrupts: u64,
+    /// The most recently delivered interrupt vector, so a LAPIC EOI can be
+    /// attributed back to the I/O APIC line that raised it.
+    last_vector: Option<u8>,
+    irq: IrqLine,
+    /// In-kernel local APIC. Firecracker requires an in-kernel irqchip, so when
+    /// this is present LAPIC accesses are serviced here and never reach the VMM.
+    lapic: Option<crate::lapic::Lapic>,
+    /// Legacy timer and interrupt controller. Present together, because the PIT
+    /// is only useful once its IRQ0 has somewhere to go.
+    pit: Option<crate::pit::Pit>,
+    pic: Option<crate::pic::Pic>,
+    /// Routes device interrupt lines to vectors.
+    ioapic: Option<crate::ioapic::IoApic>,
+    /// Monotonic nanosecond clock handed to the LAPIC. Kept as a field so a
+    /// test can drive time deterministically.
+    pub clock_ns: u64,
+
+    /// Host window in which guest paging is shadowed. `None` means the guest
+    /// runs unpaged in the arena, which is what the direct-execution tests do.
+    shadow: Option<crate::mmu::Shadow>,
+
+    host_ctx: libc::ucontext_t,
+    /// Written by the signal handler, read after `getcontext` returns a second
+    /// time. Accessed volatile because the compiler cannot see the control flow
+    /// that `setcontext`/`sigreturn` create.
+    returning: bool,
+    pending_exit: Option<Exit>,
+    pending_io_in: Option<PendingIoIn>,
+    /// A decoded MMIO load awaiting its value from the VMM.
+    pending_mmio_read: Option<crate::decode::MemAccess>,
+    cpuid_faulting: bool,
+}
+
+impl Vcpu {
+    pub fn new(arena: Arena) -> Box<Self> {
+        // SAFETY: ucontext_t is a plain-old-data struct; getcontext will fill it
+        // before the zeroed value is ever consumed.
+        let host_ctx: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        let mut v = Box::new(Vcpu {
+            regs: Regs::default(),
+            sregs: Sregs { interrupts_enabled: true, ..Default::default() },
+            cpuid: default_cpuid(),
+            msrs: std::collections::HashMap::new(),
+            arena,
+            mem: crate::mem::GuestMemory::new(),
+            emulated_insns: 0,
+            shadow_fills: 0,
+            injected_exceptions: 0,
+            injected_interrupts: 0,
+            last_vector: None,
+            irq: IrqLine::new(),
+            lapic: None,
+            pit: None,
+            pic: None,
+            ioapic: None,
+            clock_ns: 0,
+            shadow: None,
+            host_ctx,
+            returning: false,
+            pending_exit: None,
+            pending_io_in: None,
+            pending_mmio_read: None,
+            cpuid_faulting: false,
+        });
+        v.install_signal_handlers();
+        v
+    }
+
+    /// Give this thread an alternate signal stack, if it has not got one.
+    ///
+    /// Idempotent and cheap, so `run()` can call it every time rather than
+    /// requiring the caller to know which thread will execute the guest.
+    fn ensure_alt_stack() {
+        if ALT_STACK.with(|f| f.get()) {
+            return;
+        }
+        // SAFETY: allocate twice the size so a 1MB-aligned window can be carved
+        // out of it, since the trampoline finds the base by masking RSP. The
+        // mapping is deliberately leaked: it must outlive any signal that could
+        // still be delivered on this thread.
+        unsafe {
+            let raw = libc::mmap(
+                std::ptr::null_mut(),
+                ALT_STACK_SIZE * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(raw, libc::MAP_FAILED, "sigaltstack alloc failed");
+            let base = (raw as usize).next_multiple_of(ALT_STACK_SIZE);
+
+            // The trampoline reads these two words before touching anything
+            // that could depend on TLS.
+            let mut fs_base: u64 = 0;
+            arch_prctl(ARCH_GET_FS, &mut fs_base as *mut u64 as libc::c_ulong);
+            (base as *mut u32).write(ALT_STACK_MAGIC);
+            ((base + 8) as *mut u64).write(fs_base);
+
+            let ss = libc::stack_t {
+                ss_sp: base as *mut c_void,
+                ss_flags: 0,
+                ss_size: ALT_STACK_SIZE,
+            };
+            libc::sigaltstack(&ss, std::ptr::null_mut());
+        }
+        ALT_STACK.with(|f| f.set(true));
+    }
+
+    /// Turn on Intel CPUID faulting so `cpuid` traps to us instead of exposing
+    /// the host CPU. Returns false where the CPU or kernel lacks the feature, in
+    /// which case the guest would observe host CPUID values.
+    pub fn enable_cpuid_faulting(&mut self) -> bool {
+        // Probe once here so a host without the feature is reported honestly,
+        // then leave it disarmed until the guest is actually entered.
+        let ok = Self::set_cpuid_faulting(true);
+        Self::set_cpuid_faulting(false);
+        self.cpuid_faulting = ok;
+        ok
+    }
+
+    /// Turn CPUID faulting on or off for **this thread**.
+    ///
+    /// Two things make this fiddly, and both cost a boot to discover:
+    ///
+    /// * `ARCH_SET_CPUID` is per-thread, exactly like `sigaltstack`. Arming it
+    ///   only where the vCPU was constructed leaves the thread that actually
+    ///   runs the guest without it, and then every guest `cpuid` executes
+    ///   natively and returns the **host's** CPU -- silently, because nothing
+    ///   traps. The guest duly discovers AVX and an xstate layout kvmu never
+    ///   agreed to.
+    /// * It cannot simply be left on, because the VMM runs its own code on that
+    ///   same thread between exits, and *its* `cpuid` would fault too. So it is
+    ///   armed on guest entry and disarmed on VM exit, alongside the GS base.
+    ///
+    /// The argument is the CPUID *enable* bit, so 0 means "fault".
+    fn set_cpuid_faulting(on: bool) -> bool {
+        // SAFETY: ARCH_SET_CPUID only toggles a per-thread bit.
+        unsafe { arch_prctl(ARCH_SET_CPUID, if on { 0 } else { 1 }) == 0 }
+    }
+
+    fn install_signal_handlers(&mut self) {
+        Self::ensure_alt_stack();
+        // SAFETY: registering process-wide handlers.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = kvmu_signal_trampoline as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            for sig in [
+                libc::SIGSEGV,
+                libc::SIGBUS,
+                libc::SIGILL,
+                libc::SIGSYS,
+                libc::SIGFPE,
+                KICK_SIGNAL,
+            ] {
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Supply the value for a pending `in`, mirroring KVM's I/O completion.
+    pub fn complete_io_in(&mut self, value: u32) {
+        if let Some(p) = self.pending_io_in.take() {
+            let mask = match p.size {
+                1 => 0xff,
+                2 => 0xffff,
+                _ => 0xffff_ffff,
+            };
+            // Writes narrower than 32 bits preserve the upper bits of RAX; a
+            // 32-bit write zero-extends, as on real hardware.
+            self.regs.rax = if p.size == 4 {
+                (value & mask) as u64
+            } else {
+                (self.regs.rax & !(mask as u64)) | (value & mask) as u64
+            };
+        }
+    }
+
+    /// Execute guest code until the guest traps in a way the VMM must handle.
+    pub fn run(&mut self) -> Exit {
+        // The guest may be entered from a different thread than the one that
+        // created this vCPU, and the alternate signal stack is per-thread.
+        Self::ensure_alt_stack();
+
+        let me: *mut Vcpu = self;
+        CURRENT.with(|c| c.set(me));
+
+        // SAFETY: the context dance below is the core of the design. `getcontext`
+        // returns twice: once now, and once more when the signal handler copies
+        // `host_ctx` over a guest `ucontext`, so we must distinguish the two with
+        // a volatile flag that survives register restoration.
+        unsafe {
+            std::ptr::write_volatile(&mut self.returning, false);
+            getcontext(&mut self.host_ctx);
+
+            if std::ptr::read_volatile(&self.returning) {
+                CURRENT.with(|c| c.set(std::ptr::null_mut()));
+                // Hand GS back to the host, and let host code use `cpuid`
+                // again, before any VMM code runs on this thread.
+                Self::set_host_gs_base(0);
+                if self.cpuid_faulting {
+                    Self::set_cpuid_faulting(false);
+                }
+                return self.pending_exit.take().unwrap_or(Exit::Interrupted);
+            }
+
+            // An interrupt raised while we were outside the guest is delivered
+            // before re-entering it.
+            self.try_deliver_interrupt();
+
+            // The guest owns GS, and must not see the host CPU, for as long as
+            // it is running.
+            Self::set_host_gs_base(self.sregs.gs_base);
+            if self.cpuid_faulting {
+                Self::set_cpuid_faulting(true);
+            }
+
+            // "vmenter": restore the complete guest register file and run.
+            kvmu_guest_enter(&self.regs);
+        }
+    }
+
+    /// Abandon the guest and resume in `run()`. This is the VM-exit path.
+    ///
+    /// We deliberately rewrite only the general-purpose registers of the trapped
+    /// context, redirecting it to [`exit_trampoline`] on the host stack. Copying
+    /// a whole glibc `ucontext` over the kernel's signal frame does not work:
+    /// `sigreturn` validates `uc_mcontext.fpregs`, and a `getcontext` save area
+    /// is not in the layout the kernel expects, so it faults on the way out.
+    /// Leaving the kernel's own FP frame untouched sidesteps that entirely, and
+    /// the trampoline then performs the `getcontext`/`setcontext` pair -- which
+    /// *are* designed to match -- from ordinary user context.
+    ///
+    /// # Safety
+    /// `uc` must be the live `ucontext` of the signal currently being handled.
+    unsafe fn exit_to_host(&mut self, uc: *mut libc::ucontext_t, exit: Exit) {
+        if std::env::var_os("KVMU_DEBUG").is_some() {
+            eprintln!("kvmu: EXIT {exit:?} (guest rip={:#x})", self.regs.rip);
+        }
+        self.pending_exit = Some(exit);
+        std::ptr::write_volatile(&mut self.returning, true);
+
+        let host_rsp = self.host_ctx.uc_mcontext.gregs[libc::REG_RSP as usize] as u64;
+        // Land well below the host frame (clear of the 128-byte red zone) and
+        // present the alignment a function entry expects: RSP % 16 == 8, as if a
+        // return address had just been pushed.
+        let sp = ((host_rsp - 4096) & !0xfu64) - 8;
+
+        let g = &mut (*uc).uc_mcontext.gregs;
+        g[libc::REG_RIP as usize] = exit_trampoline as *const () as libc::greg_t;
+        g[libc::REG_RSP as usize] = sp as libc::greg_t;
+        g[libc::REG_RDI as usize] = (self as *mut Vcpu) as libc::greg_t;
+    }
+
+    /// Attach a shadow MMU. From here on the guest runs paged: accesses to the
+    /// window fault, get translated through the guest's own page tables, and are
+    /// filled on demand.
+    pub fn attach_shadow(&mut self, shadow: crate::mmu::Shadow) {
+        self.shadow = Some(shadow);
+    }
+
+    pub fn shadow(&self) -> Option<&crate::mmu::Shadow> {
+        self.shadow.as_ref()
+    }
+
+    pub fn shadow_mut(&mut self) -> Option<&mut crate::mmu::Shadow> {
+        self.shadow.as_mut()
+    }
+
+    /// Try to service a host page fault out of the guest's page tables.
+    ///
+    /// This deliberately touches neither `self.regs` nor the `ucontext`: on a
+    /// successful fill the trapped context is already correct, because the
+    /// faulting instruction simply has to run again.
+    ///
+    /// # Safety
+    /// `uc` must be the live `ucontext` for the current signal.
+    unsafe fn service_fault(
+        &mut self,
+        uc: *mut libc::ucontext_t,
+        addr: u64,
+        allow_inject: bool,
+    ) -> FaultOutcome {
+        let Some(sh) = self.shadow.as_ref() else { return FaultOutcome::NotOurs };
+        if !sh.contains(addr) {
+            return FaultOutcome::NotOurs;
+        }
+
+        // The host CPU already classified the access for us: REG_ERR holds the
+        // hardware page-fault error code, so we never have to decode the
+        // faulting instruction to learn read vs write vs fetch.
+        let err = (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64;
+        let acc = crate::mmu::Access {
+            write: err & 0x2 != 0,
+            // Guest CPL. Guest userspace is distinguished by Syscall User
+            // Dispatch and (later) PKU; until then everything is supervisor.
+            user: false,
+            fetch: err & 0x10 != 0,
+        };
+
+        let w = crate::mmu::translate(
+            &self.mem,
+            self.sregs.cr0,
+            self.sregs.cr3,
+            self.sregs.cr4,
+            self.sregs.efer,
+            addr,
+            acc,
+        );
+
+        if std::env::var_os("KVMU_DEBUG").is_some() {
+            eprintln!(
+                "kvmu: fault addr={addr:#x} acc={acc:?} cr0={:#x} cr3={:#x} cr4={:#x} \
+                 efer={:#x} rip={:#x} slots={} walk={w:?}",
+                self.sregs.cr0,
+                self.sregs.cr3,
+                self.sregs.cr4,
+                self.sregs.efer,
+                self.regs.rip,
+                self.mem.slots().len(),
+            );
+        }
+
+        match w {
+            Ok(w) => {
+                // Translation succeeded but the frame is not RAM: this is an
+                // MMIO access. An in-kernel device handles it in place; anything
+                // else goes out to the VMM.
+                if !self.mem.is_ram(w.gpa) {
+                    if self.lapic.is_some()
+                        && (crate::lapic::LAPIC_BASE
+                            ..crate::lapic::LAPIC_BASE + crate::lapic::LAPIC_SIZE)
+                            .contains(&w.gpa)
+                    {
+                        return self.device_access(Device::Lapic, w.gpa - crate::lapic::LAPIC_BASE, addr);
+                    }
+                    if self.ioapic.is_some() && crate::ioapic::IoApic::claims(w.gpa) {
+                        return self.device_access(
+                            Device::IoApic,
+                            w.gpa - crate::ioapic::IOAPIC_BASE,
+                            addr,
+                        );
+                    }
+                    return self.mmio_exit(w.gpa, addr);
+                }
+                match sh.fill(addr, &w) {
+                    Ok(()) => {
+                        self.shadow_fills += 1;
+                        return FaultOutcome::Filled;
+                    }
+                    Err(e) => {
+                        if std::env::var_os("KVMU_DEBUG").is_some() {
+                            eprintln!("kvmu: fill({addr:#x}) failed: {e}");
+                        }
+                    }
+                }
+                self.sregs.cr2 = addr;
+                FaultOutcome::Exit(Exit::Fault { addr, rip: self.regs.rip })
+            }
+            Err(crate::mmu::WalkError::PageFault(error_code)) => {
+                // The guest's own page tables refuse this access, so the fault
+                // belongs to the guest. Real KVM lets hardware vector it through
+                // the guest IDT; we do it in software. A guest with no IDT yet
+                // (early boot, or a test harness) gets the exit instead.
+                self.sregs.cr2 = addr;
+                if allow_inject && self.inject_exception(14, Some(error_code)).is_ok() {
+                    return FaultOutcome::Injected;
+                }
+                FaultOutcome::Exit(Exit::PageFault { gva: addr, error_code })
+            }
+            Err(_) => FaultOutcome::Exit(Exit::Fault { addr, rip: self.regs.rip }),
+        }
+    }
+
+    /// Program the real GS base so guest `%gs:` accesses resolve natively.
+    ///
+    /// `arch_prctl` is a syscall, but it only runs on a guest entry or a
+    /// `swapgs`, never per memory access. The host supports `fsgsbase`, so
+    /// `wrgsbase` would avoid the syscall entirely -- worth doing once there is
+    /// a boot to measure.
+    fn set_host_gs_base(v: u64) {
+        // SAFETY: ARCH_SET_GS only changes this thread's GS base, which host
+        // userspace does not use.
+        unsafe { arch_prctl(ARCH_SET_GS, v as libc::c_ulong) };
+    }
+
+    /// Resolve a decoded memory operand against the current register file.
+    ///
+    /// `next_rip` is the address of the following instruction, which is what
+    /// RIP-relative addressing is measured from.
+    fn effective_address(&self, m: &crate::decode::MemOperand, next_rip: u64) -> u64 {
+        if m.rip_relative {
+            return next_rip.wrapping_add(m.disp as i64 as u64);
+        }
+        let base = m.base.map(|r| self.regs.get(r)).unwrap_or(0);
+        let index = m.index.map(|r| self.regs.get(r)).unwrap_or(0);
+        base.wrapping_add(index.wrapping_mul(m.scale as u64))
+            .wrapping_add(m.disp as i64 as u64)
+    }
+
+    /// Read `size` bytes at a guest *linear* address, through the guest's own
+    /// page tables.
+    fn read_linear(&self, gva: u64, size: u8) -> Result<u64, InjectError> {
+        let w = crate::mmu::translate(
+            &self.mem,
+            self.sregs.cr0,
+            self.sregs.cr3,
+            self.sregs.cr4,
+            self.sregs.efer,
+            gva,
+            crate::mmu::Access::READ,
+        )
+        .map_err(|_| InjectError::Unmapped(gva))?;
+        self.mem.read_int(w.gpa, size).map_err(|_| InjectError::Unmapped(gva))
+    }
+
+    /// Write `size` bytes at a guest *linear* address, through the guest's own
+    /// page tables.
+    fn write_linear(&self, gva: u64, size: u8, value: u64) -> Result<(), InjectError> {
+        let w = crate::mmu::translate(
+            &self.mem,
+            self.sregs.cr0,
+            self.sregs.cr3,
+            self.sregs.cr4,
+            self.sregs.efer,
+            gva,
+            crate::mmu::Access::WRITE,
+        )
+        .map_err(|_| InjectError::Unmapped(gva))?;
+        self.mem.write_int(w.gpa, size, value).map_err(|_| InjectError::Unmapped(gva))
+    }
+
+    /// Deliver `vector` through the guest's own IDT, exactly as hardware would.
+    ///
+    /// Guest kernel code runs in host ring 3, so a guest-kernel exception is a
+    /// *same-privilege* event: there is no stack switch and no TSS lookup, just
+    /// the frame pushed on the current guest stack.
+    ///
+    /// The frame matches the 64-bit layout the guest's handler expects, ending
+    /// with the error code where the vector has one:
+    /// ```text
+    ///   higher   SS
+    ///            RSP
+    ///            RFLAGS
+    ///            CS
+    ///            RIP
+    ///   RSP ->   error code   (only for #DF #TS #NP #SS #GP #PF #AC ...)
+    /// ```
+    pub fn inject_exception(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+    ) -> Result<(), InjectError> {
+        if std::env::var_os("KVMU_DEBUG").is_some() {
+            eprintln!(
+                "kvmu: INJECT vector={vector} err={error_code:?} at rip={:#x} cr2={:#x}",
+                self.regs.rip, self.sregs.cr2
+            );
+        }
+        self.deliver_vector(vector, error_code)?;
+        self.injected_exceptions += 1;
+        Ok(())
+    }
+
+    /// A clone of this vCPU's interrupt line, for a timer thread or irqchip.
+    pub fn irq_line(&self) -> IrqLine {
+        self.irq.clone()
+    }
+
+    /// Attach an in-kernel local APIC wired to this vCPU's interrupt line.
+    pub fn attach_lapic(&mut self) {
+        self.lapic = Some(crate::lapic::Lapic::new(self.irq.clone()));
+    }
+
+    pub fn lapic(&mut self) -> Option<&mut crate::lapic::Lapic> {
+        self.lapic.as_mut()
+    }
+
+    /// Attach the legacy 8254 PIT and 8259 PIC pair. `KVM_CREATE_PIT2` is one of
+    /// the capabilities Firecracker requires.
+    pub fn attach_legacy_timer(&mut self) {
+        self.pit = Some(crate::pit::Pit::new());
+        self.pic = Some(crate::pic::Pic::new());
+    }
+
+    /// Attach the I/O APIC, which routes device GSIs to vectors.
+    pub fn attach_ioapic(&mut self) {
+        self.ioapic = Some(crate::ioapic::IoApic::new(self.irq.clone()));
+    }
+
+    pub fn ioapic(&mut self) -> Option<&mut crate::ioapic::IoApic> {
+        self.ioapic.as_mut()
+    }
+
+    /// Assert a device interrupt line. This is what `irqfd` will drive.
+    pub fn raise_gsi(&mut self, gsi: usize) -> Option<u8> {
+        self.ioapic.as_mut()?.raise(gsi)
+    }
+
+    pub fn pit(&mut self) -> Option<&mut crate::pit::Pit> {
+        self.pit.as_mut()
+    }
+    pub fn pic(&mut self) -> Option<&mut crate::pic::Pic> {
+        self.pic.as_mut()
+    }
+
+    /// Service a port-I/O access with an in-kernel device, if one claims it.
+    ///
+    /// Returns the value read, or `None` when no device owns the port and the
+    /// access has to become a `KVM_EXIT_IO` for the VMM to handle.
+    fn legacy_io(&mut self, port: u16, write: Option<u8>) -> Option<u8> {
+        let now = self.clock_ns;
+        if self.pit.is_some() && crate::pit::Pit::claims(port) {
+            let pit = self.pit.as_mut().unwrap();
+            return match write {
+                Some(v) => {
+                    pit.write(port, v, now);
+                    Some(0)
+                }
+                None => Some(pit.read(port, now)),
+            };
+        }
+        if self.pic.is_some() && crate::pic::Pic::claims(port) {
+            let pic = self.pic.as_mut().unwrap();
+            return match write {
+                Some(v) => {
+                    pic.write(port, v);
+                    Some(0)
+                }
+                None => Some(pic.read(port)),
+            };
+        }
+        None
+    }
+
+    /// Advance the LAPIC clock and let its timer fire. The VMM calls this from
+    /// its run loop or a timer thread; a raised vector lands on the IrqLine and
+    /// is delivered at the vCPU's next delivery point.
+    pub fn advance_clock(&mut self, now_ns: u64) -> Option<u8> {
+        self.clock_ns = now_ns;
+
+        // The PIT's channel 0 drives legacy IRQ0 through the PIC, which turns it
+        // into a vector. Both have to be present for that path to mean anything.
+        if let (Some(pit), Some(pic)) = (self.pit.as_mut(), self.pic.as_mut()) {
+            if pit.poll_irq0(now_ns) {
+                pic.raise(0);
+            }
+            if let Some(vector) = pic.acknowledge() {
+                self.irq.raise(vector);
+                return Some(vector);
+            }
+        }
+
+        self.lapic.as_mut()?.tick(now_ns)
+    }
+
+    /// Deliver a pending interrupt if the guest is willing to take one.
+    ///
+    /// Returns true when guest state changed, i.e. RIP now points at the guest's
+    /// handler and the caller must write the registers back.
+    fn try_deliver_interrupt(&mut self) -> bool {
+        if !self.sregs.interrupts_enabled {
+            return false;
+        }
+        let Some(v) = self.irq.highest() else { return false };
+        // An interrupt uses the same frame as an exception, minus the error
+        // code; the vector comes from the irqchip rather than from a fault.
+        if self.deliver_vector(v, None).is_ok() {
+            self.irq.clear(v);
+            self.injected_interrupts += 1;
+            self.last_vector = Some(v);
+            return true;
+        }
+        false
+    }
+
+    fn deliver_vector(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+    ) -> Result<(), InjectError> {
+        let idx = vector as u64 * 16;
+        if self.sregs.idt_limit < 15 || idx + 15 > self.sregs.idt_limit as u64 {
+            return Err(InjectError::NoGate(vector));
+        }
+        let base = self.sregs.idt_base + idx;
+        let lo = self.read_linear(base, 8)?;
+        let hi = self.read_linear(base + 8, 8)?;
+
+        let type_attr = ((lo >> 40) & 0xff) as u8;
+        if type_attr & 0x80 == 0 {
+            return Err(InjectError::NotPresent(vector));
+        }
+        let ist = ((lo >> 32) & 0x7) as u8;
+        if ist != 0 {
+            // An IST gate switches to a stack named by the TSS, which we do not
+            // model yet. Linux uses IST only for #DF/#NMI/#MC/#DB.
+            return Err(InjectError::IstUnsupported(vector));
+        }
+        let offset =
+            (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | ((hi & 0xffff_ffff) << 32);
+
+        // The guest's virtual IF lives in sregs, not in the real RFLAGS (which
+        // belongs to the host), so splice it in for the value the handler sees.
+        let pushed_rflags = (self.regs.rflags & !RFLAGS_IF)
+            | if self.sregs.interrupts_enabled { RFLAGS_IF } else { 0 };
+
+        // Hardware aligns RSP to 16 bytes before pushing an interrupt frame.
+        let old_rsp = self.regs.rsp;
+        let mut rsp = old_rsp & !0xf;
+        let mut push = |v: u64, me: &Self| -> Result<(), InjectError> {
+            rsp -= 8;
+            me.write_linear(rsp, 8, v)
+        };
+        push(self.sregs.ss as u64, self)?;
+        push(old_rsp, self)?;
+        push(pushed_rflags, self)?;
+        push(self.sregs.cs as u64, self)?;
+        push(self.regs.rip, self)?;
+        if let Some(ec) = error_code {
+            push(ec as u64, self)?;
+        }
+
+        self.regs.rsp = rsp;
+        self.regs.rip = offset;
+        self.sregs.cs = (lo >> 16) as u16;
+        // TF/RF/NT are cleared on delivery; an interrupt gate (type 0xE) also
+        // masks interrupts, a trap gate (0xF) does not.
+        self.regs.rflags &= !(RFLAGS_TF | RFLAGS_RF | RFLAGS_NT);
+        if type_attr & 0xf == 0xE {
+            self.sregs.interrupts_enabled = false;
+        }
+        Ok(())
+    }
+
+    /// Emulate a far return: pop RIP and CS off the guest stack.
+    ///
+    /// The guest uses this to enter its own code segment after loading its own
+    /// GDT. There is no privilege change to model -- guest kernel code runs at
+    /// host CPL 3 throughout -- so recording the selector and jumping is the
+    /// whole of it.
+    fn emulate_lret(&mut self, size: u8) -> Result<(), InjectError> {
+        let rsp = self.regs.rsp;
+        let rip = self.read_linear(rsp, size)?;
+        let cs = self.read_linear(rsp + size as u64, size)?;
+        self.regs.rip = rip;
+        self.regs.rsp = rsp + 2 * size as u64;
+        self.sregs.cs = cs as u16;
+        Ok(())
+    }
+
+    /// Emulate `iretq`: undo [`inject_exception`].
+    ///
+    /// The handler is responsible for having removed any error code first, as
+    /// Linux's entry code does, so exactly five quadwords are popped.
+    fn emulate_iret(&mut self) -> Result<(), InjectError> {
+        let mut rsp = self.regs.rsp;
+        let mut pop = |me: &Self| -> Result<u64, InjectError> {
+            let v = me.read_linear(rsp, 8)?;
+            rsp += 8;
+            Ok(v)
+        };
+        let rip = pop(self)?;
+        let cs = pop(self)?;
+        let rflags = pop(self)?;
+        let new_rsp = pop(self)?;
+        let ss = pop(self)?;
+
+        self.regs.rip = rip;
+        self.regs.rsp = new_rsp;
+        self.sregs.cs = cs as u16;
+        self.sregs.ss = ss as u16;
+        self.sregs.interrupts_enabled = rflags & RFLAGS_IF != 0;
+        // Only the flags ring 3 may actually set are restored into the real
+        // RFLAGS the guest runs with; IF and IOPL are the host's.
+        self.regs.rflags = (rflags & RFLAGS_GUEST_SETTABLE) | 0x2;
+        Ok(())
+    }
+
+    /// Service an in-kernel device register access without ever leaving kvmu.
+    ///
+    /// # Safety
+    /// Must be called from the fault path, where `self.regs` holds guest state.
+    unsafe fn device_access(&mut self, which: Device, off: u64, gva: u64) -> FaultOutcome {
+        let rip = self.regs.rip;
+        let mut bytes = [0u8; 16];
+        let n = self.peek_code(rip, &mut bytes);
+        let Some(m) = crate::decode::decode_mem_access(&bytes[..n]) else {
+            self.sregs.cr2 = gva;
+            return FaultOutcome::Exit(Exit::Fault { addr: gva, rip });
+        };
+
+        self.emulated_insns += 1;
+        self.regs.rip = rip + m.len as u64;
+        let now = self.clock_ns;
+
+        if m.write {
+            let raw = m.imm.unwrap_or_else(|| self.regs.get(m.reg));
+            let value = truncate(raw, m.size);
+            match which {
+                Device::Lapic => {
+                    self.lapic.as_mut().unwrap().write(off, m.size, value, now);
+                    // A LAPIC EOI also releases any level-triggered I/O APIC
+                    // line carrying that vector; without this a level device
+                    // would interrupt exactly once and then go silent forever.
+                    if off == crate::lapic::reg::EOI {
+                        if let (Some(v), Some(io)) = (self.last_vector, self.ioapic.as_mut()) {
+                            io.eoi(v);
+                        }
+                    }
+                }
+                Device::IoApic => self.ioapic.as_mut().unwrap().write(off, m.size, value),
+            }
+        } else {
+            let v = match which {
+                Device::Lapic => self.lapic.as_mut().unwrap().read(off, m.size, now),
+                Device::IoApic => self.ioapic.as_mut().unwrap().read(off, m.size),
+            };
+            let v = if m.sign_extend { sign_extend(v, m.size) } else { truncate(v, m.size) };
+            self.write_gpr(m.reg, v, m.dst_size);
+        }
+        FaultOutcome::Emulated
+    }
+
+    /// Turn a fault on a non-RAM guest frame into `KVM_EXIT_MMIO`.
+    ///
+    /// RIP is advanced here, for both loads and stores, because KVM's contract
+    /// is that the instruction has already retired by the time the VMM sees the
+    /// exit. A load's result is applied later by [`complete_mmio_read`].
+    ///
+    /// # Safety
+    /// Must be called from the fault path, where `self.regs` holds guest state.
+    unsafe fn mmio_exit(&mut self, gpa: u64, gva: u64) -> FaultOutcome {
+        let rip = self.regs.rip;
+        let mut bytes = [0u8; 16];
+        let n = self.peek_code(rip, &mut bytes);
+        let Some(m) = crate::decode::decode_mem_access(&bytes[..n]) else {
+            // An access we cannot decode. Reporting it beats guessing at the
+            // semantics of an instruction we do not understand.
+            self.sregs.cr2 = gva;
+            return FaultOutcome::Exit(Exit::Fault { addr: gva, rip });
+        };
+
+        self.emulated_insns += 1;
+        self.regs.rip = rip + m.len as u64;
+
+        if m.write {
+            let raw = m.imm.unwrap_or_else(|| self.regs.get(m.reg));
+            let value = truncate(raw, m.size);
+            FaultOutcome::Exit(Exit::Mmio { gpa, size: m.size, write: true, value })
+        } else {
+            self.pending_mmio_read = Some(m);
+            FaultOutcome::Exit(Exit::Mmio { gpa, size: m.size, write: false, value: 0 })
+        }
+    }
+
+    /// Supply the value read by a pending MMIO load, mirroring KVM's protocol
+    /// where the VMM fills in `kvm_run.mmio.data` before the next `KVM_RUN`.
+    pub fn complete_mmio_read(&mut self, value: u64) {
+        let Some(m) = self.pending_mmio_read.take() else { return };
+        let v = if m.sign_extend {
+            sign_extend(value, m.size)
+        } else {
+            truncate(value, m.size)
+        };
+        self.write_gpr(m.reg, v, m.dst_size);
+    }
+
+    /// Write a GPR with x86-64's operand-size rules: 8- and 16-bit writes
+    /// preserve the upper bits, a 32-bit write zero-extends to 64.
+    fn write_gpr(&mut self, reg: u8, value: u64, dst_size: u8) {
+        let old = self.regs.get(reg);
+        let v = match dst_size {
+            1 => (old & !0xff) | (value & 0xff),
+            2 => (old & !0xffff) | (value & 0xffff),
+            4 => value & 0xffff_ffff,
+            _ => value,
+        };
+        self.regs.set(reg, v);
+    }
+
+    /// Read instruction bytes at `rip` out of our own address space.
+    ///
+    /// # Safety
+    /// `rip` must be inside the arena or a currently-mapped shadow page; both
+    /// are guaranteed here because the guest was executing there.
+    unsafe fn peek_code(&self, rip: u64, out: &mut [u8]) -> usize {
+        let n = self.arena.peek(rip, out);
+        if n != 0 {
+            return n;
+        }
+        match self.shadow.as_ref() {
+            Some(sh) if sh.contains(rip) => {
+                // Stop at the page boundary: the next page may not be mapped.
+                // An instruction straddling the boundary will fail to decode
+                // rather than read unmapped memory, which is the honest
+                // outcome until the fetch path handles split pages.
+                let avail = (0x1000 - (rip & 0xfff)) as usize;
+                let n = out.len().min(avail);
+                std::ptr::copy_nonoverlapping(rip as *const u8, out.as_mut_ptr(), n);
+                n
+            }
+            _ => 0,
+        }
+    }
+
+    /// Handle a trap taken while executing guest code.
+    ///
+    /// # Safety
+    /// `uc` must be the live `ucontext` for the current signal.
+    unsafe fn on_trap(&mut self, sig: c_int, info: *mut libc::siginfo_t, uc: *mut libc::ucontext_t) {
+        if sig == KICK_SIGNAL {
+            // Asynchronous, and signals are delivered between instructions, so
+            // RIP is already at a boundary and the frame we build is coherent.
+            // If the guest has interrupts masked the vector simply stays
+            // pending and the guest resumes untouched.
+            self.regs.load_from(&*uc);
+            if self.try_deliver_interrupt() {
+                self.regs.store_to(&mut *uc);
+            }
+            return;
+        }
+
+        // A fault inside the entry trampoline is the guest stack not yet being
+        // shadowed, taken *before* the guest register file has been installed.
+        // The ucontext holds trampoline state, so capturing it into `self.regs`
+        // would overwrite the guest's RIP with the address of the faulting
+        // `pushq` -- after which `pushq`/`ret` would push and pop that same
+        // address forever, a two-instruction loop that never faults again.
+        // Service the page and leave both register files alone.
+        let trap_rip = (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+        if in_entry_trampoline(trap_rip) {
+            let addr = (*info).si_addr() as u64;
+            // No injection from here: `self.regs` holds pre-entry guest state
+            // and the trampoline is mid-flight, so there is nothing coherent to
+            // vector into.
+            match self.service_fault(uc, addr, false) {
+                FaultOutcome::Filled => {}
+                FaultOutcome::Exit(e) => self.exit_to_host(uc, e),
+                FaultOutcome::Injected | FaultOutcome::Emulated | FaultOutcome::NotOurs => {
+                    self.exit_to_host(uc, Exit::Fault { addr, rip: self.regs.rip })
+                }
+            }
+            return;
+        }
+
+        self.regs.load_from(&*uc);
+
+        if sig == libc::SIGSYS {
+            // Syscall User Dispatch: RIP is already past the `syscall`, since the
+            // instruction itself advances it (return address lands in RCX). This
+            // is a trap, not a fault -- do not rewind or skip.
+            let nr = sigsys_syscall_nr(info) as u64;
+            self.exit_to_host(uc, Exit::Syscall { nr });
+            return;
+        }
+
+        // A paging fault is distinguishable from the #GP a privileged
+        // instruction raises: only the former carries SEGV_MAPERR/SEGV_ACCERR.
+        // Checking this first means a demand-paging fill never has to decode
+        // the faulting instruction at all.
+        if sig == libc::SIGSEGV {
+            // `libc` does not re-export these; they are the `si_code` values
+            // from <asm-generic/siginfo.h>.
+            const SEGV_MAPERR: c_int = 1;
+            const SEGV_ACCERR: c_int = 2;
+            let code = (*info).si_code;
+            if code == SEGV_MAPERR || code == SEGV_ACCERR {
+                match self.service_fault(uc, (*info).si_addr() as u64, true) {
+                    FaultOutcome::Filled => return,
+                    FaultOutcome::Injected | FaultOutcome::Emulated => {
+                        // Guest state changed -- either RIP is now at the
+                        // guest's handler, or the device access retired.
+                        self.regs.store_to(&mut *uc);
+                        return;
+                    }
+                    FaultOutcome::Exit(e) => {
+                        self.exit_to_host(uc, e);
+                        return;
+                    }
+                    // Not a shadow fault: fall through to the
+                    // privileged-instruction path below.
+                    FaultOutcome::NotOurs => {}
+                }
+            }
+        }
+
+        // Fetch the faulting instruction. It lives in the arena, or in a
+        // shadowed guest page -- either way it is mapped in our own address
+        // space, so this is a plain read.
+        let rip = self.regs.rip;
+        let mut bytes = [0u8; 16];
+        let n = self.peek_code(rip, &mut bytes);
+        if n == 0 {
+            self.exit_to_host(uc, Exit::Fault { addr: (*info).si_addr() as u64, rip });
+            return;
+        }
+
+        let Some(d) = decode(&bytes[..n]) else {
+            self.exit_to_host(uc, Exit::UnknownInstruction { rip, bytes });
+            return;
+        };
+
+        self.emulated_insns += 1;
+        let next = rip + d.len as u64;
+
+        match d.insn {
+            Insn::Hlt => {
+                self.regs.rip = next;
+                self.exit_to_host(uc, Exit::Hlt);
+            }
+            Insn::Out { port, size } => {
+                let port = self.resolve_port(port);
+                let mask = io_mask(size);
+                let value = (self.regs.rax & mask) as u32;
+                // An in-kernel device retires the access without the VMM ever
+                // seeing it, exactly as an in-kernel irqchip must.
+                if self.legacy_io(port, Some(value as u8)).is_some() {
+                    self.resume(uc, next);
+                    return;
+                }
+                self.regs.rip = next;
+                self.exit_to_host(uc, Exit::Io { dir: IoDir::Out, port, size, value });
+            }
+            Insn::In { port, size } => {
+                let port = self.resolve_port(port);
+                if let Some(v) = self.legacy_io(port, None) {
+                    self.regs.rax = (self.regs.rax & !0xff) | v as u64;
+                    self.resume(uc, next);
+                    return;
+                }
+                self.regs.rip = next;
+                self.pending_io_in = Some(PendingIoIn { size });
+                self.exit_to_host(uc, Exit::Io { dir: IoDir::In, port, size, value: 0 });
+            }
+
+            // Everything below is handled entirely in software and the guest
+            // resumes without the VMM ever being told.
+            Insn::MovFromCr { cr, gpr } => {
+                let v = self.read_cr(cr);
+                self.regs.set(gpr, v);
+                self.resume(uc, next);
+            }
+            Insn::MovToCr { cr, gpr } => {
+                let v = self.regs.get(gpr);
+                self.write_cr(cr, v);
+                self.resume(uc, next);
+            }
+            Insn::MovFromDr { gpr, .. } => {
+                self.regs.set(gpr, 0);
+                self.resume(uc, next);
+            }
+            Insn::MovToDr { .. } => self.resume(uc, next),
+            Insn::Rdmsr => {
+                let idx = self.regs.rcx as u32;
+                let v = match idx {
+                    MSR_FS_BASE => self.sregs.fs_base,
+                    MSR_GS_BASE => self.sregs.gs_base,
+                    MSR_KERNEL_GS_BASE => self.sregs.kernel_gs_base,
+                    MSR_EFER => self.sregs.efer,
+                    _ => self.msrs.get(&idx).copied().unwrap_or(0),
+                };
+                self.regs.rax = v & 0xffff_ffff;
+                self.regs.rdx = v >> 32;
+                self.resume(uc, next);
+            }
+            Insn::Wrmsr => {
+                let idx = self.regs.rcx as u32;
+                let v = (self.regs.rdx << 32) | (self.regs.rax & 0xffff_ffff);
+                match idx {
+                    MSR_FS_BASE => self.sregs.fs_base = v,
+                    MSR_GS_BASE => {
+                        self.sregs.gs_base = v;
+                        Self::set_host_gs_base(v);
+                    }
+                    MSR_KERNEL_GS_BASE => self.sregs.kernel_gs_base = v,
+                    // EFER is mirrored into sregs so guest mode changes stay visible.
+                    MSR_EFER => {
+                        self.sregs.efer = v;
+                        self.msrs.insert(idx, v);
+                    }
+                    _ => {
+                        self.msrs.insert(idx, v);
+                    }
+                }
+                self.resume(uc, next);
+            }
+            Insn::Cpuid => {
+                let (f, i) = (self.regs.rax as u32, self.regs.rcx as u32);
+                let e = self.lookup_cpuid(f, i);
+                if std::env::var_os("KVMU_DEBUG").is_some() {
+                    eprintln!(
+                        "kvmu: CPUID {f:#x}/{i} -> eax={:#x} ebx={:#x} ecx={:#x} edx={:#x}",
+                        e.eax, e.ebx, e.ecx, e.edx
+                    );
+                }
+                self.regs.rax = e.eax as u64;
+                self.regs.rbx = e.ebx as u64;
+                self.regs.rcx = e.ecx as u64;
+                self.regs.rdx = e.edx as u64;
+                self.resume(uc, next);
+            }
+            Insn::Ud2 => {
+                // Vector 6, no error code. RIP stays on the `ud2` because that
+                // is what the guest's handler expects to find in the bug table.
+                if self.inject_exception(6, None).is_ok() {
+                    self.regs.store_to(&mut *uc);
+                } else {
+                    self.exit_to_host(uc, Exit::UnknownInstruction { rip, bytes });
+                }
+            }
+            Insn::Xgetbv => {
+                let v = if self.regs.rcx as u32 == 0 { self.sregs.xcr0.max(1) } else { 0 };
+                self.regs.rax = v & 0xffff_ffff;
+                self.regs.rdx = v >> 32;
+                self.resume(uc, next);
+            }
+            Insn::Xsetbv => {
+                if self.regs.rcx as u32 == 0 {
+                    // Bit 0 (x87) is architecturally always set.
+                    self.sregs.xcr0 = ((self.regs.rdx << 32)
+                        | (self.regs.rax & 0xffff_ffff))
+                        | 1;
+                }
+                self.resume(uc, next);
+            }
+            Insn::Cli => {
+                self.sregs.interrupts_enabled = false;
+                self.resume(uc, next);
+            }
+            Insn::Sti => {
+                self.sregs.interrupts_enabled = true;
+                // Anything that arrived while interrupts were masked becomes
+                // deliverable now. RIP must advance past the `sti` first, so the
+                // handler returns to the instruction after it.
+                //
+                // Real x86 also blocks interrupts for exactly one instruction
+                // after `sti`, so that `sti; hlt` cannot race; we deliver
+                // immediately instead, which is a (documented) deviation.
+                self.regs.rip = next;
+                self.try_deliver_interrupt();
+                self.regs.store_to(&mut *uc);
+            }
+            // Descriptor-table and cache maintenance: accepted and ignored. The
+            // guest's GDT/IDT are not consulted while it runs under host paging.
+            Insn::MovToSeg { sreg, gpr } => {
+                let sel = self.regs.get(gpr) as u16;
+                // In 64-bit mode DS/ES/SS/CS have no base -- the CPU treats it
+                // as zero whatever the descriptor says -- so recording the
+                // selector is the whole of the semantics. FS and GS do have
+                // bases, but a selector load takes them from the descriptor,
+                // and Linux loads a flat one here before setting the real base
+                // through MSR_{FS,GS}_BASE.
+                match sreg {
+                    0 => self.sregs.es = sel,
+                    1 => self.sregs.cs = sel,
+                    2 => self.sregs.ss = sel,
+                    3 => self.sregs.ds = sel,
+                    4 => {
+                        self.sregs.fs = sel;
+                        self.sregs.fs_base = 0;
+                    }
+                    _ => {
+                        self.sregs.gs = sel;
+                        self.sregs.gs_base = 0;
+                        Self::set_host_gs_base(0);
+                    }
+                }
+                self.resume(uc, next);
+            }
+            Insn::MovFromSeg { sreg, gpr } => {
+                let sel = match sreg {
+                    0 => self.sregs.es,
+                    1 => self.sregs.cs,
+                    2 => self.sregs.ss,
+                    3 => self.sregs.ds,
+                    4 => self.sregs.fs,
+                    _ => self.sregs.gs,
+                };
+                self.regs.set(gpr, sel as u64);
+                self.resume(uc, next);
+            }
+            Insn::Swapgs => {
+                // Exchange the two halves and make the new one take effect
+                // immediately: we are about to sigreturn straight back into
+                // guest code that expects %gs to have changed.
+                std::mem::swap(&mut self.sregs.gs_base, &mut self.sregs.kernel_gs_base);
+                Self::set_host_gs_base(self.sregs.gs_base);
+                self.resume(uc, next);
+            }
+            // Loading a descriptor-table register. The guest's IDT in
+            // particular must be recorded: Linux builds its early page tables
+            // *from its own #PF handler*, so without this the first direct-map
+            // access is unrecoverable.
+            Insn::Lidt(m) | Insn::Lgdt(m) => {
+                let ea = self.effective_address(&m, next);
+                match (self.read_linear(ea, 2), self.read_linear(ea + 2, 8)) {
+                    (Ok(limit), Ok(base)) => {
+                        if matches!(d.insn, Insn::Lidt(_)) {
+                            self.sregs.idt_base = base;
+                            self.sregs.idt_limit = limit as u16;
+                        } else {
+                            self.sregs.gdt_base = base;
+                            self.sregs.gdt_limit = limit as u16;
+                        }
+                        self.resume(uc, next);
+                    }
+                    // The descriptor itself is unreadable; the guest is about to
+                    // be very confused either way, so say so.
+                    _ => self.exit_to_host(uc, Exit::Fault { addr: ea, rip }),
+                }
+            }
+            Insn::Sgdt | Insn::Sidt | Insn::Ltr | Insn::Lldt
+            | Insn::Str | Insn::Sldt | Insn::Wbinvd | Insn::Invd | Insn::Invlpg
+            | Insn::Lmsw | Insn::Smsw => self.resume(uc, next),
+
+            Insn::Rdtsc | Insn::Rdtscp => {
+                // These execute natively; reaching here means the CPU trapped for
+                // another reason, so treat it as a genuine fault.
+                self.exit_to_host(uc, Exit::Fault { addr: (*info).si_addr() as u64, rip });
+            }
+            Insn::Iret => match self.emulate_iret() {
+                // emulate_iret sets RIP/RSP/RFLAGS itself; do not advance past
+                // the instruction, we are returning somewhere else entirely.
+                Ok(()) => {
+                    // `iret` restores IF, so a vector that was held off while
+                    // the handler ran becomes deliverable at this boundary --
+                    // which is exactly what hardware does. Without this, a
+                    // second pending interrupt would wait until the next
+                    // unrelated exit.
+                    self.try_deliver_interrupt();
+                    self.regs.store_to(&mut *uc)
+                }
+                Err(_) => self.exit_to_host(uc, Exit::Shutdown),
+            },
+            Insn::Lret { size } => match self.emulate_lret(size) {
+                // Like `iret`, this lands somewhere else entirely, so RIP must
+                // not be advanced past the instruction.
+                Ok(()) => self.regs.store_to(&mut *uc),
+                Err(_) => self.exit_to_host(uc, Exit::Shutdown),
+            },
+            Insn::Sysret | Insn::NotPrivileged => {
+                self.exit_to_host(uc, Exit::UnknownInstruction { rip, bytes });
+            }
+        }
+    }
+
+    /// Resume the guest at `next`, applying our register updates to the context.
+    ///
+    /// # Safety
+    /// `uc` must be the live `ucontext` for the current signal.
+    unsafe fn resume(&mut self, uc: *mut libc::ucontext_t, next: u64) {
+        self.regs.rip = next;
+        self.regs.store_to(&mut *uc);
+    }
+
+    fn resolve_port(&self, p: Port) -> u16 {
+        match p {
+            Port::Imm(i) => i as u16,
+            Port::Dx => self.regs.rdx as u16,
+        }
+    }
+
+    fn read_cr(&self, cr: u8) -> u64 {
+        match cr {
+            0 => self.sregs.cr0,
+            2 => self.sregs.cr2,
+            3 => self.sregs.cr3,
+            4 => self.sregs.cr4,
+            8 => self.sregs.cr8,
+            _ => 0,
+        }
+    }
+
+    fn write_cr(&mut self, cr: u8, v: u64) {
+        match cr {
+            0 => self.sregs.cr0 = v,
+            2 => self.sregs.cr2 = v,
+            3 => self.sregs.cr3 = v,
+            4 => self.sregs.cr4 = v,
+            8 => self.sregs.cr8 = v,
+            _ => {}
+        }
+    }
+
+    fn lookup_cpuid(&self, f: u32, i: u32) -> CpuidEntry {
+        self.cpuid
+            .iter()
+            .find(|e| e.function == f && e.index == i)
+            .or_else(|| self.cpuid.iter().find(|e| e.function == f))
+            .copied()
+            .unwrap_or(CpuidEntry { function: f, index: i, eax: 0, ebx: 0, ecx: 0, edx: 0 })
+    }
+}
+
+/// Resumes host execution after a VM exit.
+///
+/// `sigreturn` drops us here on the host stack, out of signal context, so the
+/// `setcontext` below runs as a normal call and pairs correctly with the
+/// `getcontext` in [`Vcpu::run`].
+extern "C" fn exit_trampoline(vcpu: *mut Vcpu) -> ! {
+    // SAFETY: `vcpu` was planted in RDI by `exit_to_host` and points at the
+    // boxed Vcpu whose `run()` frame `host_ctx` describes.
+    unsafe {
+        setcontext(&(*vcpu).host_ctx);
+    }
+    unreachable!("setcontext returned in exit trampoline");
+}
+
+/// Extract `si_syscall` from a `SIGSYS` `siginfo_t`.
+///
+/// The libc crate exposes no accessor for the `_sigsys` arm of the `_sifields`
+/// union, so we read it by offset. On 64-bit Linux the common header is
+/// `si_signo`, `si_errno`, `si_code` (3 x 4 bytes) padded to 16, after which
+/// `_sigsys` lays out `_call_addr` (8 bytes) then `_syscall` (4 bytes) --
+/// putting the syscall number at offset 24.
+///
+/// # Safety
+/// `info` must be a `siginfo_t` delivered for `SIGSYS`.
+unsafe fn sigsys_syscall_nr(info: *const libc::siginfo_t) -> i32 {
+    const SI_SYSCALL_OFFSET: usize = 24;
+    (info as *const u8).add(SI_SYSCALL_OFFSET).cast::<i32>().read_unaligned()
+}
+
+#[inline]
+fn io_mask(size: u8) -> u64 {
+    match size {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => 0xffff_ffff,
+    }
+}
+
+/// A deliberately modest CPUID view. Advertising less than the host is safe;
+/// advertising more is not, so we expose a conservative baseline.
+/// The synthetic CPU the guest sees.
+///
+/// Nothing here is read from the host: intercepting `cpuid` so the guest cannot
+/// observe the real machine is one of the four interception mechanisms the
+/// design rests on. Every feature bit set below is one kvmu can actually back.
+///
+/// The leaf *set* is not arbitrary either. Firecracker's CPUID normalisation
+/// refuses to boot without leaves 0, 1, 6, 7, 0xA, and 0x80000000-1, -5, -6, -8;
+/// a missing one aborts with `MissingLeaf...` before the guest ever runs.
+pub fn default_cpuid() -> Vec<CpuidEntry> {
+    let e = |function: u32, index: u32, eax: u32, ebx: u32, ecx: u32, edx: u32| CpuidEntry {
+        function,
+        index,
+        eax,
+        ebx,
+        ecx,
+        edx,
+    };
+    // "GenuineIntel" -- Firecracker rejects any other vendor outright.
+    let (v_ebx, v_edx, v_ecx) = (
+        u32::from_le_bytes(*b"Genu"),
+        u32::from_le_bytes(*b"ineI"),
+        u32::from_le_bytes(*b"ntel"),
+    );
+    let brand = b"kvmu direct-execution vCPU      ";
+    let w = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+
+    vec![
+        // Leaf 0: highest standard leaf, and the vendor string.
+        e(0x0, 0, 0xb, v_ebx, v_ecx, v_edx),
+        // Leaf 1: family/model/stepping and the base feature set.
+        //   EDX: FPU, VME, DE, PSE, TSC, MSR, PAE, MCE, CX8, APIC, SEP, MTRR,
+        //        PGE, MCA, CMOV, PAT, PSE36, CLFSH, MMX, FXSR, SSE, SSE2
+        //   ECX: SSE3, PCLMULQDQ, SSSE3, CX16, SSE4.1, SSE4.2, POPCNT, HYPERVISOR
+        // XSAVE and OSXSAVE are deliberately absent: advertising them makes the
+        // guest execute `xsetbv` and manage extended state kvmu does not save
+        // across a trap. Legacy FXSAVE covers everything a guest kernel needs.
+        // Deliberately absent: VMX (we cannot nest), AVX and beyond (the guest
+        // would use state we do not save), x2APIC (no IPI support yet).
+        e(
+            0x1,
+            0,
+            0x0003_06a9,
+            // EBX: CLFLUSH line size 8*8=64B, one logical processor, APIC id 0.
+            0x0000_0800,
+            (1 << 0) | (1 << 1) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20)
+                | (1 << 23) | (1 << 31),
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+                | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11)
+                | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16)
+                | (1 << 17) | (1 << 19) | (1 << 23) | (1 << 24) | (1 << 25)
+                | (1 << 26),
+        ),
+        // Leaf 4: deterministic cache parameters. Subleaf 3 terminates the list
+        // by reporting cache type 0.
+        e(0x4, 0, 0x0000_0121, 0x0140_01c0, 0x0000_003f, 0x0000_0001),
+        e(0x4, 1, 0x0000_0122, 0x01c0_003f, 0x0000_003f, 0x0000_0001),
+        e(0x4, 2, 0x0000_0143, 0x03c0_003f, 0x0000_01ff, 0x0000_0001),
+        e(0x4, 3, 0x0000_0000, 0, 0, 0),
+        // Leaf 6: thermal and power management. Nothing offered.
+        e(0x6, 0, 0, 0, 0, 0),
+        // Leaf 7 subleaf 0: extended features. FSGSBASE is advertised because
+        // the host has it; SMEP and SMAP because the shadow MMU enforces both.
+        e(0x7, 0, 0, (1 << 0) | (1 << 7) | (1 << 20), 0, 0),
+        // Leaf 0xA: performance monitoring. Version 0 == none available.
+        e(0xa, 0, 0, 0, 0, 0),
+        // Leaf 0xB: extended topology. One thread per core, one core, so the
+        // guest concludes a uniprocessor machine.
+        e(0xb, 0, 0x0000_0000, 0x0000_0001, 0x0000_0100, 0x0000_0000),
+        e(0xb, 1, 0x0000_0000, 0x0000_0001, 0x0000_0201, 0x0000_0000),
+        // Leaf 0x80000000: highest extended leaf.
+        e(0x8000_0000, 0, 0x8000_0008, 0, 0, 0),
+        // Leaf 0x80000001: SYSCALL (11), NX (20) and long mode (29). NX matters
+        // -- the guest kernel sets EFER.NXE and the shadow MMU honours it.
+        e(0x8000_0001, 0, 0, 0, 1 << 0, (1 << 11) | (1 << 20) | (1 << 29)),
+        // Leaves 0x80000002-4: the processor brand string.
+        e(0x8000_0002, 0, w(brand, 0), w(brand, 4), w(brand, 8), w(brand, 12)),
+        e(0x8000_0003, 0, w(brand, 16), w(brand, 20), w(brand, 24), w(brand, 28)),
+        e(0x8000_0004, 0, 0x0000_0020, 0x0000_0020, 0x0000_0020, 0x0000_0000),
+        // Leaf 0x80000005: L1 cache. Intel reports zero here, but the leaf must
+        // exist or Firecracker aborts with MissingLeaf0x80000005.
+        e(0x8000_0005, 0, 0, 0, 0, 0),
+        // Leaf 0x80000006: L2 cache, 512KB 16-way with 64-byte lines.
+        e(0x8000_0006, 0, 0, 0, 0x0200_4040, 0),
+        // Leaf 0x80000007: invariant TSC (EDX bit 8). True here because guest
+        // rdtsc executes natively against the host's own invariant TSC.
+        e(0x8000_0007, 0, 0, 0, 0, 1 << 8),
+        // Leaf 0x80000008: 40 physical and 48 linear address bits. The 48 is
+        // load-bearing -- it is what tells the guest it has 4-level paging,
+        // which is the layout the shadow MMU walks.
+        e(0x8000_0008, 0, 0x0000_3028, 0, 0, 0),
+    ]
+}
+
+/// Signal entry point for every guest trap.
+///
+/// # Safety
+/// Installed via `sigaction`; the kernel guarantees the argument shapes.
+extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void) {
+    let uc = ucp as *mut libc::ucontext_t;
+    let vcpu = CURRENT.with(|c| c.get());
+
+    // A trap with no vCPU running, or from code that is neither the guest nor
+    // our entry sequence, is a fault in our own process. Swallowing it would
+    // turn a host bug into silent corruption, so restore the default action and
+    // let it kill us.
+    // The kick is asynchronous and may land while the vCPU thread is in host
+    // code, where there is no guest to interrupt. Ignoring it is correct: the
+    // interrupt is already pending and will be delivered at the next entry.
+    if sig == KICK_SIGNAL && vcpu.is_null() {
+        return;
+    }
+
+    let in_guest = if vcpu.is_null() {
+        false
+    } else {
+        // SAFETY: CURRENT is non-null only while `run()` owns this vCPU.
+        let v = unsafe { &*vcpu };
+        // SAFETY: the kernel supplied a valid ucontext and siginfo.
+        let rip = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64 };
+        let addr = unsafe { (*info).si_addr() as u64 };
+        let in_shadow = |a: u64| v.shadow.as_ref().is_some_and(|s| s.contains(a));
+
+        sig == libc::SIGSYS
+            || sig == KICK_SIGNAL
+            // Unpaged: guest code lives in the arena.
+            || v.arena.contains(rip)
+            // Paged: guest code lives at a guest VA inside the shadow window.
+            || in_shadow(rip)
+            // Faulting on the guest stack while entering the guest. Require the
+            // *address* to be a guest address, so a genuine bug in the entry
+            // sequence still crashes us rather than being absorbed.
+            || (in_entry_trampoline(rip) && in_shadow(addr))
+    };
+
+    if !in_guest && std::env::var_os("KVMU_DEBUG").is_some() {
+        // SAFETY: reading the trapped context for diagnostics only.
+        unsafe {
+            eprintln!(
+                "kvmu: DECLINED sig={} rip={:#x} addr={:#x} vcpu_null={}",
+                sig,
+                (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64,
+                (*info).si_addr() as u64,
+                vcpu.is_null(),
+            );
+        }
+    }
+    if !in_guest {
+        // SAFETY: resetting to SIG_DFL and re-raising produces the normal crash.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+        return;
+    }
+
+    // SAFETY: `vcpu` is non-null and points at the boxed Vcpu owned by `run()`
+    // on this thread, which is blocked in the guest and cannot be aliased.
+    unsafe { (*vcpu).on_trap(sig, info, uc) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_roundtrip_through_ucontext() {
+        // SAFETY: zeroed ucontext used purely as a register carrier here.
+        let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        let r = Regs {
+            rax: 1, rbx: 2, rcx: 3, rdx: 4, rsi: 5, rdi: 6, rbp: 7, rsp: 8,
+            r8: 9, r9: 10, r10: 11, r11: 12, r12: 13, r13: 14, r14: 15, r15: 16,
+            rip: 0x1234, rflags: 0x202,
+        };
+        r.store_to(&mut uc);
+        let mut back = Regs::default();
+        back.load_from(&uc);
+        assert_eq!(r, back);
+    }
+
+    #[test]
+    fn gpr_index_mapping_matches_encoding() {
+        let mut r = Regs::default();
+        // Encoding order is rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi -- note rcx before rdx.
+        for i in 0..16u8 {
+            r.set(i, 0x100 + i as u64);
+        }
+        assert_eq!(r.rax, 0x100);
+        assert_eq!(r.rcx, 0x101);
+        assert_eq!(r.rdx, 0x102);
+        assert_eq!(r.rbx, 0x103);
+        assert_eq!(r.r15, 0x10f);
+        for i in 0..16u8 {
+            assert_eq!(r.get(i), 0x100 + i as u64);
+        }
+    }
+
+    #[test]
+    fn io_in_completion_respects_width() {
+        let arena = Arena::new(0x1_0000_0000, 0x1000).unwrap();
+        let mut v = Vcpu::new(arena);
+        v.regs.rax = 0xffff_ffff_ffff_ffff;
+        v.pending_io_in = Some(PendingIoIn { size: 1 });
+        v.complete_io_in(0x42);
+        // A byte-wide `in` replaces only AL.
+        assert_eq!(v.regs.rax, 0xffff_ffff_ffff_ff42);
+
+        v.regs.rax = 0xffff_ffff_ffff_ffff;
+        v.pending_io_in = Some(PendingIoIn { size: 4 });
+        v.complete_io_in(0xdead_beef);
+        // A 32-bit `in` zero-extends into the full register.
+        assert_eq!(v.regs.rax, 0xdead_beef);
+    }
+
+    #[test]
+    fn arena_rejects_out_of_range_peek() {
+        let arena = Arena::new(0x2_0000_0000, 0x1000).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(arena.peek(0x1_0000_0000, &mut buf), 0);
+        assert_eq!(arena.peek(0x2_0000_0000, &mut buf), 16);
+        // A read near the end is clamped rather than running off the mapping.
+        assert_eq!(arena.peek(0x2_0000_0ff8, &mut buf), 8);
+    }
+}
