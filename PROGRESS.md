@@ -5,7 +5,7 @@ works, what is a proven dead end, exactly where we are stuck, and what to do
 next. A new session should be able to read this file and resume without
 re-deriving anything.
 
-Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. musl's TLS self-check passes now that the guest FS base is applied, and `/init` issues its first real syscall; the boot stops there, on a SIGSEGV whose signal cannot be delivered.)
+Last updated: 2026-07-27 (**the guest kernel boots to completion under unmodified Firecracker** and reaches `Run /init as init process`. CPL is now paravirtualised alongside IF, since the `iretq` into ring 3 does not fault and the transition cannot be observed from outside. **`/init` now runs in guest userspace** -- demand-paging its own pages and having its syscalls reflected into the guest kernel. `/init` runs, demand-pages and takes ring 3 -> ring 0 transitions, stopping at musl's TLS self-check. The guest FS base that would clear it is built but not yet re-entrant, so it is gated behind `KVMU_GUEST_FS=1`.)
 
 ---
 
@@ -898,27 +898,74 @@ the trap handler, and hands the host's back on a VM exit.
 Confirmed working: musl's TLS self-check **passes** -- the `hlt` is gone -- and
 `/init` proceeds to issue a real `syscall`.
 
-### Where it stops now — the first reflected syscall
+### The guest FS base is not re-entrant yet — gated off by default
 
-This is a **trade, not a pure win**, and the log shows it: the run gets to the
-first syscall rather than running on, so it now ends with 4 user-mode faults
-instead of 389. Forward in logical progress, shorter in wall-clock.
+Applying the guest FS base makes musl's TLS check pass and gets `/init` to its
+first real `syscall`, which the guest then services correctly: the trace shows
+`entry_SYSCALL_64` reading `cpu_tss_rw + TSS_sp0` through `%gs` and pushing onto
+the entry stack, both faults serviced. Then the process dies.
 
-The guest executes `entry_SYSCALL_64` correctly -- the trace shows it reading
-`cpu_tss_rw + TSS_sp0` through `%gs` (`fault addr=0x10003ea06004`,
-`rip=entry_SYSCALL_64+0xe44`) and then pushing onto the entry stack
-(`fault addr=0x100002ff8`, write, `+0xe4d`). Both faults are serviced. The
-process then dies with `SIGSEGV` **and our handler is never entered** (no
-`DECLINED` line, which is emitted unconditionally), so the signal is arriving
-somewhere it cannot be delivered.
+`gdb` on the core named the shape:
 
-That "handler never entered" signature has appeared before in this project and
-has always meant the *delivery* failed rather than the fault being unhandleable.
-The prime suspect is the alternate stack or FS: the trampoline finds the host FS
-base by masking RSP to the 1MB-aligned alt-stack base and checking a magic word,
-and a signal taken while FS is the guest's is exactly the case that path exists
-for. Verify that the trampoline's magic check actually passes on this path before
-looking anywhere else.
+```
+#0  kvmu::vcpu::on_signal
+#1  kvmu_signal_trampoline          <- the tail, after the handler returned
+#3  <signal handler called>
+#4  kvmu_signal_trampoline
+#6  0x41a00138                      <- entry_SYSCALL_64+0x138, the guest
+```
+
+**The switch has a window.** `on_signal` cannot install the guest's FS base
+itself: everything that runs afterwards -- the function epilogue, the signal
+restorer -- is *host* code, and its first TLS access faults. That re-enters the
+handler, which does the same thing again. Moving the switch into the trampoline's
+tail (`call` instead of `jmp`, then `ARCH_SET_FS`, then `ret`) shrinks the window
+to a few asm instructions and is the right shape, but has not closed it: the
+signal still arrives around that last syscall.
+
+Two things learned while chasing it, both worth keeping:
+
+* **`SA_NODEFER` is not the diagnostic aid it looks like.** A second `SIGSEGV`
+  while servicing the first is fatal *with no handler call at all* -- that is the
+  "handler never entered" signature, and it has cost time twice now. Adding
+  `SA_NODEFER` makes the handler re-entrant, but converts that immediate,
+  readable death into unbounded recursion that exhausts the alternate signal
+  stack, which is worse to read. A comment at the `sigaction` site records this;
+  turn it on deliberately, briefly, when a nested fault needs identifying.
+* **The failing address is diagnostic on its own.** Both crashes wrote a few
+  bytes *below* a 1MB-aligned boundary, which is the alternate stack's base --
+  i.e. stack exhaustion, not a wild pointer. The alt stack is 1MB-aligned
+  precisely so the trampoline can find it by masking RSP, and that alignment
+  makes an overflow instantly recognisable.
+
+**The work is kept but gated.** `KVMU_GUEST_FS=1` turns it on; the default
+preserves the known-good path, which runs *further*:
+
+```
+default:            85 user faults, 24 ring 3 -> 0 deliveries, clean exit
+KVMU_GUEST_FS=1:     3 user faults, dies on the first syscall
+```
+
+That is deliberate. Guest userspace cannot work without the FS base, but shipping
+it on by default would trade a boot that reaches musl's TLS check for one that
+dies earlier -- and this project's rule is to keep a known-good reference.
+
+### Where the boot stops now
+
+Default build: `/init` runs, demand-pages, takes ring 3 -> ring 0 transitions,
+and stops at musl's TLS self-check (`hlt`, now correctly delivered as `#GP`)
+because `%fs:0` still reads the host's TLS. Clean exit, no crash.
+
+The single remaining blocker to a booted userspace is therefore **making the FS
+switch re-entrant**, and the two candidate designs are:
+
+1. **`wrfsbase` instead of `arch_prctl`.** The host has `fsgsbase` (§3). A single
+   unprivileged instruction removes the syscall from the window entirely, which
+   is where the signal appears to be landing.
+2. **Block signals across the window.** `rt_sigprocmask` around the switch, or
+   simply arrange that the guest's base is only ever loaded while executing guest
+   code -- which is what the trampoline's `call`/`ret` restructure was reaching
+   for and nearly achieves.
 
 ### The earlier diagnosis, for the record — virtual IF is not observable
 
@@ -1319,26 +1366,29 @@ bare metal (no nested virt exposed to the guest)
 | user CS/SS on an exception frame (from STAR) | **working** — was silently breaking the guest's `swapgs` |
 | **guest userspace demand-paging and syscalls** | **working** — 389 user faults, syscalls reflected |
 | `hlt` at CPL 3 raises #GP | **working** |
-| guest FS base applied on entry/resume | **working** — musl's TLS self-check passes |
-| **the first reflected `syscall`** | **blocked** — SIGSEGV whose signal cannot be delivered |
+| guest FS base (`KVMU_GUEST_FS=1`) | **built, not re-entrant** — off by default |
+| **musl's TLS self-check** | **blocked** — needs the FS switch, see below |
 | guest FS base | trampoline restores the *host* base; guest base still not applied |
 | `irqfd`/`ioeventfd` pumping | registration only, no poller |
 | guest-userspace entry (SUD + FS base) | primitive validated, not wired in |
 | PKU isolation | not started — bring-up only, not for untrusted guests |
 
-### Next step — why the fatal signal cannot be delivered
+### Next step — make the FS switch re-entrant
 
-1. **Check the trampoline's magic test on the syscall path.** It masks RSP to the
-   1MB-aligned alternate-stack base and compares `"kvmu"`. If that fails it skips
-   the FS restore, and the first Rust instruction in `on_signal` touches TLS with
-   the *guest's* FS base -- which now actually differs from the host's, where
-   before it was always zero. Log the masked base and the magic word.
-2. **Then check the alternate stack itself.** "Handler never entered" has always
-   meant delivery failed, not that the fault was unhandleable.
-3. Then follow `/init` through its syscalls; `syscall`/`sysret` reflection is
-   built and the entry path demonstrably executes.
-4. Then `irqfd`/`ioeventfd` pumping, which is **not** on the critical path for
-   DoD: the microVM boots from an initramfs with no drives.
+Everything else for a booted userspace is in place. This is the blocker.
+
+1. **Use `wrfsbase`.** The host has `fsgsbase` (§3), so the switch can be one
+   unprivileged instruction instead of an `arch_prctl` syscall -- and the signal
+   currently lands on or around that syscall. This is the cheapest thing to try
+   and it removes a whole class of window.
+2. **Or block signals across the window** with `rt_sigprocmask`, so nothing can
+   be delivered between installing the guest base and `sigreturn`.
+3. Verify with `KVMU_GUEST_FS=1`; success looks like musl getting past its thread
+   pointer check and `/init` making progress through its syscalls.
+4. Then follow `/init`; `syscall`/`sysret` reflection is built and
+   `entry_SYSCALL_64` demonstrably executes.
+5. `irqfd`/`ioeventfd` pumping is **not** on the critical path: the microVM boots
+   from an initramfs with no drives.
 
 Reproduce the whole thing with `scripts/fc-build-patched.sh`. Note the two host
 prerequisites it documents: the build deps (`libclang-dev`, `cmake`,

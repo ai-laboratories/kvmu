@@ -207,6 +207,17 @@ fn raw_trace(tag: &[u8], vals: &[(&[u8], u64)]) {
 
 /// True while a trap handler is on this thread's stack, so a *second* trap
 /// taken while servicing the first can be recognised and reported.
+/// FS base to install *after* `on_signal` returns, or `u64::MAX` for "leave the
+/// host's alone".
+///
+/// The switch cannot be done from Rust: anything that runs after it -- the
+/// function epilogue, the signal restorer -- would be host code executing with
+/// the guest's FS base, and its first TLS access faults. That re-enters the
+/// handler, which does the same thing again, and the recursion exhausts the
+/// alternate stack. So the trampoline performs it as its literally last act.
+static PENDING_GUEST_FS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
 static IN_HANDLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Is `KVMU_DEBUG` set?
@@ -224,10 +235,30 @@ fn debug_enabled() -> bool {
     DEBUG_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Is the guest FS base applied? Off by default.
+///
+/// Applying it is *required* for guest userspace -- musl reads its thread
+/// pointer from `%fs:0` -- but the switch is not yet re-entrant: a fault taken
+/// while the guest's base is loaded re-enters the handler before the trampoline
+/// can put the host's back, and that second fault is fatal. Until that is
+/// solved, the default keeps the known-good path, which runs much further into
+/// `/init` before dying on musl's TLS self-check. Set `KVMU_GUEST_FS=1` to work
+/// on it.
+static GUEST_FS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn guest_fs_enabled() -> bool {
+    GUEST_FS_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Publish the debug flag. Host context only.
 fn init_debug_flag() {
     DEBUG_ON.store(
         std::env::var_os("KVMU_DEBUG").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    GUEST_FS_ON.store(
+        std::env::var_os("KVMU_GUEST_FS").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -347,9 +378,25 @@ core::arch::global_asm!(
     "popq %rdx",
     "popq %rsi",
     "popq %rdi",
-    "jmp {handler}",                       // tail call, frame untouched
+    // `call`, not `jmp`: we need to run after the handler. The extra push it
+    // makes would misalign the ABI's 16-byte stack, so compensate first.
+    "subq $8, %rsp",
+    "call {handler}",
+    "addq $8, %rsp",
+    // Hand the guest its FS base back as the very last thing before returning
+    // to the restorer, so no host instruction ever executes with it loaded.
+    "movq {pending_fs}(%rip), %rsi",
+    "cmpq $-1, %rsi",
+    "je 3f",
+    "movq $-1, {pending_fs}(%rip)",
+    "movl $0x1002, %edi",                  // ARCH_SET_FS
+    "movl $158, %eax",                     // __NR_arch_prctl
+    "syscall",
+    "3:",
+    "ret",
     handler = sym on_signal,
     sud = sym SUD_SELECTOR,
+    pending_fs = sym PENDING_GUEST_FS,
     options(att_syntax)
 );
 
@@ -982,6 +1029,14 @@ impl Vcpu {
             // SA_RESTART so an asynchronous kick landing on the vCPU thread
             // while it is inside the VMM does not turn into a spurious EINTR
             // in code that never expected a signal.
+            // NOTE: SA_NODEFER was tried here so that a fault taken *inside* the
+            // handler would still reach it -- without it, a second SIGSEGV while
+            // servicing the first is fatal with no handler call at all, which is
+            // the "handler never entered" signature that has cost time more than
+            // once. It is deliberately *not* set: it converts that immediate,
+            // visible death into unbounded recursion that exhausts the
+            // alternate stack instead, which is strictly harder to read. Turn it
+            // on temporarily when a nested fault needs identifying.
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
             // The kick must not nest inside a trap handler. Emulating a
@@ -1058,7 +1113,9 @@ impl Vcpu {
                 // Hand GS back to the host, and let host code use `cpuid`
                 // again, before any VMM code runs on this thread.
                 Self::set_host_gs_base(0);
-                Self::set_host_fs_base(HOST_FS.with(|f| f.get()));
+                if guest_fs_enabled() {
+                    Self::set_host_fs_base(HOST_FS.with(|f| f.get()));
+                }
                 if self.cpuid_faulting {
                     Self::set_cpuid_faulting(false);
                 }
@@ -1072,7 +1129,9 @@ impl Vcpu {
             // The guest owns GS, and must not see the host CPU, for as long as
             // it is running.
             Self::set_host_gs_base(self.sregs.gs_base);
-            Self::set_host_fs_base(self.sregs.fs_base);
+            if guest_fs_enabled() {
+                Self::set_host_fs_base(self.sregs.fs_base);
+            }
             if self.cpuid_faulting {
                 Self::set_cpuid_faulting(true);
             }
@@ -2765,11 +2824,15 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
     IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: same aliasing argument as the `on_trap` call above.
     if unsafe { (*vcpu).pending_exit.is_none() } {
-        unsafe {
-            (*vcpu).arm_sud();
-            // The trampoline put the *host* FS base back so this handler could
-            // use libc; give the guest its own back before resuming it.
-            Vcpu::set_host_fs_base((*vcpu).sregs.fs_base);
+        // SAFETY: same aliasing argument as the `on_trap` call above.
+        unsafe { (*vcpu).arm_sud() };
+        // Ask the trampoline to restore the guest's FS base on its way out. It
+        // must not happen here -- see PENDING_GUEST_FS.
+        if guest_fs_enabled() {
+            PENDING_GUEST_FS.store(
+                unsafe { (*vcpu).sregs.fs_base },
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 }
