@@ -1605,6 +1605,42 @@ corruption reflected back.
 Superseded by the guest declining FSGSBASE, which removes the need to track a
 base the guest can change without trapping at all.
 
+### glibc userspace works, not just musl
+
+Everything up to here ran musl/busybox. A real distro rootfs -- Arch, Debian --
+is **glibc**, which is a materially different exercise: a much larger dynamic
+loader, heavier TLS use, and IFUNC resolvers that run before `main`. TLS is
+exactly the path that was fragile (the FS base), so this was the largest untested
+risk for a distro target.
+
+`scripts/make-rootfs-glibc.sh` borrows the **host's** glibc rather than needing a
+distro image or a network: it copies PIE binaries and every shared object `ldd`
+names, at their original paths so the recorded interpreter and `DT_NEEDED`
+entries resolve unchanged. It refuses any non-PIE binary, because the guest's
+mmap floor would.
+
+Under kvmu:
+
+```
+kvmu-glibc: ======== GLIBC USERSPACE ========
+kvmu-glibc: loader: /lib64/ld-linux-x86-64.so.2
+kvmu-glibc:   OK   cat: cat (GNU coreutils) 9.4
+kvmu-glibc:   OK   id: id (GNU coreutils) 9.4
+kvmu-glibc:   OK   ls: ls (GNU coreutils) 9.4
+kvmu-glibc:   OK   uname: uname (GNU coreutils) 9.4
+kvmu-glibc: glibc binaries: 4 ok, 0 failed
+kvmu-glibc: ======== DONE ========
+[    3.147504] reboot: System halted
+```
+
+Identical results under stock Firecracker with `/dev/kvm`, which is the baseline
+that makes the kvmu run meaningful.
+
+Two libcs coexist in the one image without trouble -- they are separate
+processes -- so the musl `/init` drives the glibc binaries. What this does *not*
+prove: threads, `dlopen`, and anything that needs `AT_HWCAP2`-gated code paths.
+It does prove the loader, IFUNC resolution, TLS setup and ordinary syscalls.
+
 ### Performance against real KVM — measured### Performance against real KVM — measured
 
 `scripts/bench-kvm-vs-kvmu.sh`. Same `vmlinux`, same initramfs, both ways: the
