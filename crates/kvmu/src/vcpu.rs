@@ -1473,6 +1473,17 @@ impl Vcpu {
     /// access has to become a `KVM_EXIT_IO` for the VMM to handle.
     fn legacy_io(&mut self, port: u16, write: Option<u8>) -> Option<u8> {
         let now = self.clock_ns;
+
+        // Port 0x80 is the POST/delay port. No device lives there: Linux writes
+        // it from `outb_p()` purely to burn an I/O cycle, which it does around
+        // every PIC and PIT access. Real KVM absorbs it in-kernel, so a VMM
+        // never sees one; kvmu was surfacing all of them, which cost 534 exits
+        // in one boot and made Firecracker log an error for each
+        // ("IO write @ 0x80 failed: MissingAddressRange"). Reads return the
+        // usual float value.
+        if port == 0x80 {
+            return Some(if write.is_some() { 0 } else { 0xff });
+        }
         if self.pit.is_some() && crate::pit::Pit::claims(port) {
             let pit = self.pit.as_mut().unwrap();
             return match write {

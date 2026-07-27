@@ -1637,9 +1637,47 @@ Identical results under stock Firecracker with `/dev/kvm`, which is the baseline
 that makes the kvmu run meaningful.
 
 Two libcs coexist in the one image without trouble -- they are separate
-processes -- so the musl `/init` drives the glibc binaries. What this does *not*
-prove: threads, `dlopen`, and anything that needs `AT_HWCAP2`-gated code paths.
-It does prove the loader, IFUNC resolution, TLS setup and ordinary syscalls.
+processes -- so the musl `/init` drives the glibc binaries.
+
+**Threads and `dlopen` too.** A purpose-built binary (`scripts/make-rootfs-glibc.sh`
+will include any PIE you name) spawns four threads, each writing and re-checking
+its own `__thread` slot across 200 malloc/free rounds with a `sched_yield()` in
+the middle, then `dlopen`s a library:
+
+```
+                     real KVM                      kvmu
+    gtest:  threads=4 tls_failures=0    threads=4 tls_failures=0
+            dlopen=ok                   dlopen=ok
+```
+
+Per-thread TLS was the one to worry about -- every thread has its **own FS base**,
+and the guest kernel reloads it on each context switch. It works because the
+guest declines FSGSBASE and therefore switches FS with `wrmsr`, which kvmu
+intercepts. This is the same fix that unblocked AMD, paying off twice.
+
+Remaining untested in userspace: `AT_HWCAP2`-gated code paths, and anything
+needing more than one vCPU.
+
+### Port 0x80 was costing 534 exits a boot
+
+Comparing the two runs turned up something the guest never complains about:
+
+| | port 0x80 writes reaching the VMM |
+|---|---|
+| real KVM | **0** |
+| kvmu (before) | **534** |
+
+Port 0x80 is the POST/delay port. Nothing lives there -- Linux writes it from
+`outb_p()` purely to burn an I/O cycle, which it does around every PIC and PIT
+access. Real KVM absorbs it in-kernel so a VMM never sees one. kvmu was
+surfacing every write, and Firecracker logged an error for each
+(`IO write @ 0x80 failed: MissingAddressRange`) while the guest carried on
+regardless.
+
+Now absorbed in `legacy_io` alongside the PIT and PIC: 534 exits and 534 error
+lines gone. The lesson is the one this file keeps repeating -- **diff kvmu
+against real KVM rather than against expectations**; the guest was perfectly
+happy and said nothing.
 
 ### Performance against real KVM — measured### Performance against real KVM — measured
 

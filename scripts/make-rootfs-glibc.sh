@@ -32,7 +32,9 @@ for b in $BINS; do
         echo "    SKIP $b: not a PIE, the guest's mmap floor would refuse it"
         continue
     fi
-    install -D "$b" "$STAGE/glibc$b"
+    # Always land in /glibc/bin/<name>, whatever the host path was -- the
+    # init script iterates that directory.
+    install -D "$b" "$STAGE/glibc/bin/$(basename "$b")"
     # Copy every shared object the loader will want, at its original path so
     # the recorded interpreter and DT_NEEDED entries resolve unchanged.
     ldd "$b" | grep -oE '/[^ ]+\.so[^ ]*' | while read -r lib; do
@@ -57,8 +59,10 @@ log "loader: $(ls -l /lib64/ld-linux-x86-64.so.2 2>/dev/null | tr -s ' ' | cut -
 ok=0; fail=0
 for b in /glibc/bin/*; do
     [ -x "$b" ] || continue
-    if out=$("$b" --version 2>&1 | head -1) || out=$("$b" 2>&1 | head -1); then
-        log "  OK   $(basename "$b"): ${out:-ran}"
+    if out=$("$b" --version 2>&1) || out=$("$b" 2>&1); then
+        # Every line, not just the first: a test binary's later lines are
+        # exactly the ones worth seeing.
+        echo "$out" | while read -r l; do [ -n "$l" ] && log "  OK   $(basename "$b"): $l"; done
         ok=$((ok + 1))
     else
         log "  FAIL $(basename "$b")"
