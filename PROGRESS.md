@@ -1770,19 +1770,58 @@ time. That is a real cost but a well-understood one, and it is the guest's
 console configuration as much as kvmu's overhead -- the command line asks for
 both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
 
+### Where the remaining ~2x actually sits
+
+After the CR3 and port-0x80 fixes, one virtio-blk rootfs boot costs:
+
+| event | count |
+|---|---|
+| shadow-MMU faults | 17,672 |
+| port I/O exits | ~30,000 (console: an LSR poll + a TX write per byte) |
+| injections / ring 3 -> 0 | ~1,100 each |
+| MMIO exits | 197 |
+
+Faults and console I/O are now the same order, where faults used to outnumber
+everything 5:1. The important part: **real KVM pays the same console exit count**
+-- Firecracker emulates the 8250 in userspace either way, so those exits are not
+kvmu's to remove. What differs is the cost *per* exit: a KVM vmexit against a
+signal delivery plus decode plus emulate plus `sigreturn`.
+
+So the remaining gap is per-exit overhead, and the levers are (a) fewer guest
+exits, which mostly means less console output in production, and (b) a cheaper
+trap path. Neither is a correctness issue and both want a quiet machine to
+measure properly -- the numbers here move ±30% with host load, and real KVM's own
+best time varied 0.41-0.98s across runs today.
+
+**Two measurement traps**, both of which produced confident nonsense before being
+caught:
+
+* **`quiet` suppresses `/dev/kmsg`.** The bring-up `/init` logs through it, so
+  the DONE marker vanishes and a benchmark polls until its deadline -- which
+  looks exactly like a hang. Use a marker printed at emergency level
+  (`reboot: System halted`) if measuring a quiet boot.
+* **`/init` sleeps 2s before `poweroff`** so printk can drain. That dominates a
+  quiet boot and makes the comparison meaningless without subtracting it.
+
 ### What is left (beyond DoD)
 
 None of this is required for the Definition of Done, which boots from an
 initramfs with no drives.
 
-1. **virtio** — `virtio-blk` boots a real rootfs (above). `virtio-net` is
-   untried, and the guest currently needs `acpi=off`; making the ACPI path work
-   means either Firecracker describing the device in the DSDT or the guest
-   allocating an IRQ descriptor for a command-line virtio device.
-2. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
-3. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
+1. **virtio-net** — untried, and **blocked on the environment rather than the
+   code**: it needs a host TAP device, which needs `CAP_NET_ADMIN`. There is no
+   passwordless sudo here, and the one existing TAP is enslaved to `incusbr0`
+   (a live Incus container's networking), so it is not available to borrow.
+   Create one with `sudo ip tuntap add dev kvmu0 mode tap user $USER` to test.
+   The `irqfd`/`ioeventfd` paths it would exercise are the same ones virtio-blk
+   already proves.
+2. **`acpi=off`** is still required for command-line virtio devices. Making the
+   ACPI path work means either Firecracker describing the device in the DSDT, or
+   the guest allocating an IRQ descriptor for a command-line virtio device.
+3. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
+4. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
    guest shares the address space, so this is **not** safe for untrusted guests.
-4. **Performance** — **1.8x** real KVM on wall time, memory at parity (66MB vs
+5. **Performance** — **~2x** real KVM on wall time, memory at parity (66MB vs
    62MB), after fixing the CR3 over-flush and the guest-RAM copy. What is left is
    mostly port I/O: two exits per console byte, doubled because the guest asks
    for both `earlyprintk` and `console=ttyS0`.
