@@ -2683,16 +2683,21 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
         // Leaf 7 subleaf 0: SMEP (7) and SMAP (20), because the shadow MMU
         // enforces both.
         //
-        // FSGSBASE (bit 0) is deliberately **not** advertised, even though the
-        // host has it and kvmu itself uses `wrfsbase`. A guest told it has
-        // FSGSBASE sets its FS base with `wrfsbase`, which is *unprivileged*:
-        // it executes natively, never traps, and `sregs.fs_base` silently goes
-        // stale -- so the next resume installs the old value over the guest's
-        // and its very next `%fs:0` read faults at address 0. Without the bit,
-        // Linux uses `wrmsr(MSR_FS_BASE)`, which is privileged and which we
-        // already track. Same reasoning as IF and CPL: prefer the path we can
-        // observe.
-        e(0x7, 0, 0, (1 << 7) | (1 << 20), 0, 0),
+        // FSGSBASE (bit 0) *is* advertised, and the guest declines it itself.
+        //
+        // kvmu cannot let the guest use `wrfsbase`/`wrgsbase`: both are
+        // unprivileged, so they change the real bases without trapping, kvmu's
+        // tracked copies go stale, and `wrgsbase` additionally displaces the
+        // `swapgs` that `Vcpu::cpl` reads as its timing signal.
+        //
+        // Hiding the bit here was the previous answer and it only works where
+        // `cpuid` can be intercepted -- CPUID faulting is **Intel-only**, so on
+        // AMD the guest sees the host's bit no matter what this table says. The
+        // guest therefore calls `setup_clear_cpu_cap(X86_FEATURE_FSGSBASE)` in
+        // `kvmu_pv_irq_init()` (see kernel/pvirq.py), which is vendor-neutral
+        // and needs nothing from us. Advertising it here keeps this table
+        // honest about the CPU and proves that path is the one doing the work.
+        e(0x7, 0, 0, (1 << 0) | (1 << 7) | (1 << 20), 0, 0),
         // Leaf 0xA: performance monitoring. Version 0 == none available.
         e(0xa, 0, 0, 0, 0, 0),
         // Leaf 0xB: extended topology. One thread per core, one core, so the

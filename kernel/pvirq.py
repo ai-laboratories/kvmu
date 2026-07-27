@@ -189,6 +189,35 @@ static void __init kvmu_pv_irq_init(void)
 	if (rdmsrl_safe(0x4b564d20U, &back) || back != pa)
 		return;
 
+	/*
+	 * Decline FSGSBASE for ourselves.
+	 *
+	 * kvmu tracks the guest's FS base so it can reload it on entry, and
+	 * `wrfsbase` is *unprivileged*: a guest that uses it changes the real
+	 * base without trapping, kvmu's copy goes stale, and the next resume
+	 * installs the old value over it -- userspace then faults on its first
+	 * `%fs:0`. The same applies to `wrgsbase`, which additionally replaces
+	 * the `swapgs` that kvmu uses to observe ring changes.
+	 *
+	 * Hiding the bit in CPUID works only where `cpuid` can be intercepted,
+	 * which is an **Intel-only** capability (CPUID faulting). Declining it
+	 * here instead is vendor-neutral and needs nothing from the hypervisor:
+	 * this runs long before identify_cpu() applies cpu_caps_cleared.
+	 */
+	setup_clear_cpu_cap(X86_FEATURE_FSGSBASE);
+
+	/*
+	 * Same argument for everything else kvmu does not implement. Its CPUID
+	 * table omits these, but that table is only authoritative where `cpuid`
+	 * can be intercepted; declining them here holds on any vendor.
+	 *
+	 * XSAVE: kvmu does not manage extended state across a trap, and Linux's
+	 * dependency table clears AVX and the rest with it.
+	 * X2APIC: no IPI support, and there is only one vCPU.
+	 */
+	setup_clear_cpu_cap(X86_FEATURE_XSAVE);
+	setup_clear_cpu_cap(X86_FEATURE_X2APIC);
+
 	/* Only now may the accessors use the word: kvmu knows where it is. */
 	kvmu_pv_irq_on = true;
 }
