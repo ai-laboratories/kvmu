@@ -1504,13 +1504,27 @@ path engages. Both boot the virtio-blk rootfs to `DONE` and halt.
 
 **What AMD still needs**, and it is no longer fatal:
 
-* The guest will see the **host's** CPUID. Two consequences matter. FSGSBASE
-  becoming visible is the serious one -- the guest would set its FS base with an
-  unprivileged `wrfsbase` that never traps, exactly the staleness that broke
-  userspace before. The fix is to stop *hiding* it and start *reading it back*:
-  `rdfsbase` at trap entry, before the trampoline swaps in the host's, so the
-  tracked value cannot go stale however the guest set it. That is better
-  engineering than the current hiding on both vendors.
+* The guest will see the **host's** CPUID, and **FSGSBASE becoming visible is
+  the blocker.** This was attempted and reverted; what the attempt established
+  is worth more than the code was:
+
+  1. The obvious fix -- `rdfsbase` in the trampoline on every trap, so the
+     tracked FS base cannot go stale however the guest set it -- **is not a
+     drop-in**. Added on its own, with FSGSBASE still hidden, it broke the boot:
+     `/init` died with `SIGSEGV` a few instructions in. The reason was not
+     isolated before reverting, and it should be, because the idea is sound.
+  2. Advertising FSGSBASE has a *second* consequence that the FS fix does not
+     touch. Linux then also manipulates the **GS** base with
+     `rdgsbase`/`wrgsbase` rather than `swapgs`, which breaks two things at
+     once: kvmu programs the real GS base from `sregs.gs_base` on guest entry
+     and would clobber whatever the guest set, and `swapgs` is the *timing* half
+     of the CPL signal (see `Vcpu::cpl`). `/init` died with `SIGSEGV` within a
+     few instructions of starting.
+
+  So AMD needs three things together, not one: FS read back, **GS read back**,
+  and a CPL signal that does not lean on `swapgs`. The paravirt word already
+  supplies CPL *intent*; what `swapgs` provides is the exact instant, and that
+  would need another source.
 * XSAVE/AVX would also become visible. Worth re-testing rather than assuming
   broken: the host kernel saves and restores the full FPU state across signal
   delivery, so extended state may already survive a trap.
