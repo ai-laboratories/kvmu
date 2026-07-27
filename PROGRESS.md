@@ -1631,6 +1631,30 @@ Faults outnumber console exits 5:1, and at a few microseconds each for signal
 delivery plus a page-table walk plus one `mmap` they account for essentially the
 whole gap. The console is the obvious suspect and is **not** the problem.
 
+**With a real disk in the path** (virtio-blk rootfs, read-only, timed directly):
+
+| | best | runs |
+|---|---|---|
+| stock Firecracker + `/dev/kvm` | 0.31 s | 0.31 / 0.34 / 0.35 |
+| kvmu | 0.73 s | 0.73 / 0.86 / 0.95 |
+
+**2.4x**, against 1.8x for the initramfs boot -- the extra is virtio's exits,
+which is the shape you would expect.
+
+Three things about *measuring* this that cost time and are worth not repeating:
+
+* **A read-write rootfs is corrupted by benchmarking it.** Killing the VMM
+  mid-write leaves the ext4 journal dirty, so the first run of the next batch
+  pays for a recovery and skews or fails. Benchmark a read-only image -- and note
+  a dirty image cannot be mounted read-only *at all*, so rebuild it first.
+* **`awk`'s `systime()` is a gawk extension.** The harness's deadline check
+  silently never fired under mawk; it uses bash's `SECONDS` now.
+* **The summary read stale files** from `/tmp` and cheerfully printed a ratio
+  from a previous run. It clears them at startup now.
+
+Also worth knowing about the bring-up image: `/tmp` is on the rootfs, not a
+tmpfs, so `/init`'s filesystem-write step is skipped when the root is read-only.
+
 The two fixes, both single-file, and their effect:
 
 1. **A CR3 write flushes the entire shadow window.** `write_cr` calls

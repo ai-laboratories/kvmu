@@ -23,6 +23,8 @@ DEADLINE="${DEADLINE:-90}"   # seconds
 RUNS="${RUNS:-3}"
 
 cd "$KVMU_DIR" || exit 1
+# Results from a previous invocation must not leak into this one's summary.
+rm -f /tmp/.bench-kvm /tmp/.bench-kvmu
 
 # One run. Prints "wall cpu rss guest" or nothing on failure.
 run_one() {
@@ -37,10 +39,13 @@ run_one() {
 
     # Poll for the guest to finish its work, not for the VMM to exit: a halted
     # microVM does not necessarily terminate its VMM.
+    # `SECONDS`, not awk's systime(): the latter is a gawk extension and the
+    # deadline silently never fired under mawk.
+    local started=$SECONDS
     until grep -q "$MARKER" "$log" 2>/dev/null; do
         sleep 0.02
         kill -0 "$pid" 2>/dev/null || break
-        awk -v s="$t0" 'BEGIN{exit !(systime() - int(s) > '"$DEADLINE"')}' && break
+        [ $(( SECONDS - started )) -ge "$DEADLINE" ] && break
     done
     t1=$(date +%s.%N)
 
@@ -81,7 +86,9 @@ bench() {
     echo "$best" > "/tmp/.bench-$tag"
 }
 
-echo "same vmlinux + initramfs, $RUNS runs each, best-of and mean of host wall time"
+echo "config: $(basename "$CONFIG"), $RUNS runs each, best-of and mean of host wall time"
+echo "note: killing the VMM mid-write leaves a read-write rootfs dirty, which costs"
+echo "      the first run of each batch an fsck. Benchmark a read-only image."
 echo
 printf '%-14s %12s %12s %12s %11s %14s\n' \
     "" "wall best" "wall mean" "host cpu" "peak rss" "(guest clock)"
