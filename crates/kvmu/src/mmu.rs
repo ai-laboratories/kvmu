@@ -120,6 +120,17 @@ pub enum WalkError {
     BadTable(u64),
 }
 
+/// The host's `vm.mmap_min_addr`, i.e. the lowest address userspace may map.
+///
+/// Read live rather than cached: it is a sysctl, `sysctl -w` does not survive a
+/// reboot, and a wrong answer here would mislabel an unrelated `EPERM`.
+fn host_mmap_min_addr() -> u64 {
+    std::fs::read_to_string("/proc/sys/vm/mmap_min_addr")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// Sign-extension check for 48-bit linear addresses.
 fn canonical(gva: u64) -> bool {
     let top = gva >> 47;
@@ -307,7 +318,20 @@ impl Shadow {
             )
         };
         if p == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
+            let e = std::io::Error::last_os_error();
+            // EPERM on a low base is almost always the host's mmap floor, and
+            // the bare errno is close to undiagnosable by the time it has been
+            // mapped to a VMM error several layers up. Name the cause.
+            if e.raw_os_error() == Some(libc::EPERM) && base < host_mmap_min_addr() {
+                return Err(std::io::Error::other(format!(
+                    "cannot reserve the shadow window at {base:#x}: the host's \
+                     vm.mmap_min_addr is {}. A guest starts identity-mapped, so \
+                     its first addresses are below that floor. Fix with: \
+                     sudo sysctl -w vm.mmap_min_addr=4096",
+                    host_mmap_min_addr()
+                )));
+            }
+            return Err(e);
         }
         if p as u64 != base {
             // SAFETY: the kernel just returned this mapping to us.
@@ -798,9 +822,18 @@ mod tests {
         let ram = Ram::new();
         let gm = &ram.gm;
         // A 2MB guest page covering [0, 2MB), as Firecracker's identity map
-        // uses -- but the window starts above page zero.
-        let base = 0x1000u64;
-        let gva = 0x8fe8;
+        // uses -- but the window starts above it.
+        //
+        // The base is taken from the host's own `mmap_min_addr` rather than
+        // hard-coded, so this passes whatever the floor is set to. A real boot
+        // needs that floor lowered (see kvm.rs), but a unit test should not
+        // depend on a host-wide sysctl to run at all.
+        let floor: u64 = std::fs::read_to_string("/proc/sys/vm/mmap_min_addr")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0x10000);
+        let base = floor.max(0x1000);
+        let gva = base + 0x7fe8;
         gm.write_int(PML4 + ((gva >> 39) & 0x1ff) * 8, 8, PDPT | P_RW_US).unwrap();
         gm.write_int(PDPT + ((gva >> 30) & 0x1ff) * 8, 8, PD | P_RW_US).unwrap();
         gm.write_int(PD + ((gva >> 21) & 0x1ff) * 8, 8, PTE_P | PTE_RW | PTE_PS).unwrap();

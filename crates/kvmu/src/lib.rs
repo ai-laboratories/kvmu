@@ -21,6 +21,7 @@ pub mod lapic;
 pub mod mem;
 pub mod mmu;
 pub mod pic;
+pub mod pkey;
 pub mod pit;
 pub mod vcpu;
 
@@ -29,6 +30,7 @@ pub use ioapic::IoApic;
 pub use kvm::{Kvm, MemoryRegion, VcpuExit, VcpuFd, VmFd, VmLayout};
 pub use lapic::Lapic;
 pub use pic::Pic;
+pub use pkey::GuestIsolation;
 pub use pit::Pit;
 pub use mem::{GuestMemory, MemSlot};
 pub use mmu::{Access, Shadow, Walk, WalkError};

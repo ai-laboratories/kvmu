@@ -1212,3 +1212,134 @@ fn a_level_triggered_line_is_released_by_the_guests_lapic_eoi() {
     // ...and the line can fire again.
     assert_eq!(g.vcpu.raise_gsi(5), Some(0x51));
 }
+
+// --- PKU isolation ----------------------------------------------------------
+//
+// The hole being closed: guest virtual addresses *are* host virtual addresses
+// (GVA == HVA is what makes the shadow MMU cheap), and the VMM lives in the same
+// address space. So a guest that simply names a VMM address reaches it with no
+// translation and no shadow entry -- the CPU just does the load. That is why
+// PROGRESS.md called kvmu unsafe for untrusted guests.
+//
+// These tests tag a single page rather than calling `enable_pkey_isolation()`,
+// which walks /proc/self/maps and is therefore process-wide -- it would tag the
+// memory of every other test running concurrently. Closing the key is
+// per-thread, so this stays sound under `cargo test`.
+
+/// A page of VMM memory holding a secret the guest must not obtain.
+fn vmm_secret_page(secret: u64) -> u64 {
+    // SAFETY: a fresh anonymous page, checked, then written.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert!(p != libc::MAP_FAILED);
+        std::ptr::write_volatile(p as *mut u64, secret);
+        p as u64
+    }
+}
+
+/// `movabs $addr,%rbx ; mov (%rbx),%rax ; hlt`
+fn read_absolute(addr: u64) -> Vec<u8> {
+    let mut code = vec![0x48, 0xbb];
+    code.extend_from_slice(&addr.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x8b, 0x03, 0xf4]);
+    code
+}
+
+#[test]
+fn without_isolation_a_guest_can_read_vmm_memory() {
+    const WINDOW: u64 = 0x0000_7b00_0000_0000;
+    const SECRET: u64 = 0x5ec8_e7c0_ffee_1234;
+    let code_gva = WINDOW + 0x20_0000;
+    let data_gva = WINDOW + 0x30_0000;
+    let mut g = Guest::new(0x0000_4c00_0000_0000, WINDOW, code_gva, data_gva, PTE_P | PTE_RW);
+
+    // No page table entry, no shadow fill, no cooperation from kvmu: the guest
+    // just names the address, because it is a host address too.
+    let secret = vmm_secret_page(SECRET);
+    g.load_code(WINDOW, code_gva, &read_absolute(secret));
+
+    assert_eq!(g.run_until_exit(), Exit::Hlt);
+    assert_eq!(
+        g.vcpu.regs.rax, SECRET,
+        "baseline: an unisolated guest reads VMM memory directly. This is the \
+         hole -- it is asserted so that the fix below is demonstrably a fix."
+    );
+}
+
+#[test]
+fn an_isolated_guest_cannot_read_vmm_memory() {
+    use kvmu::pkey::GuestIsolation;
+
+    const WINDOW: u64 = 0x0000_7d00_0000_0000;
+    const SECRET: u64 = 0x5ec8_e7c0_ffee_1234;
+    let code_gva = WINDOW + 0x20_0000;
+    let data_gva = WINDOW + 0x30_0000;
+    let mut g = Guest::new(0x0000_4e00_0000_0000, WINDOW, code_gva, data_gva, PTE_P | PTE_RW);
+
+    let secret = vmm_secret_page(SECRET);
+    let iso = GuestIsolation::new().expect("this host has PKU");
+    // SAFETY: our own live page.
+    unsafe { iso.tag(secret, 4096, libc::PROT_READ | libc::PROT_WRITE).expect("tag") };
+    g.vcpu.arm_isolation(iso);
+
+    g.load_code(WINDOW, code_gva, &read_absolute(secret));
+    g.vcpu.regs.rax = 0xdead;
+
+    let exit = g.run_until_exit();
+    assert_ne!(
+        g.vcpu.regs.rax, SECRET,
+        "the guest must not obtain the secret -- this is the isolation claim"
+    );
+    assert_ne!(exit, Exit::Hlt, "the read must fault rather than complete");
+    // The VMM still learns what happened, rather than the guest dying silently.
+    match exit {
+        Exit::Fault { addr, .. } => assert_eq!(addr, secret, "reported at the address it reached for"),
+        other => panic!("expected a Fault naming the VMM address, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_isolated_guest_still_runs_normally() {
+    use kvmu::pkey::GuestIsolation;
+
+    const WINDOW: u64 = 0x0000_7c00_0000_0000;
+    let code_gva = WINDOW + 0x20_0000;
+    let data_gva = WINDOW + 0x30_0000;
+    let mut g = Guest::new(0x0000_4d00_0000_0000, WINDOW, code_gva, data_gva, PTE_P | PTE_RW);
+
+    let iso = GuestIsolation::new().expect("this host has PKU");
+    let secret = vmm_secret_page(0);
+    // SAFETY: our own live page.
+    unsafe { iso.tag(secret, 4096, libc::PROT_READ | libc::PROT_WRITE).unwrap() };
+    g.vcpu.arm_isolation(iso);
+
+    // Ordinary guest work: read, increment, store back. Every one of those steps
+    // takes a demand fault, so the handler crosses the key boundary repeatedly.
+    let mut code = vec![0x48, 0xbb];
+    code.extend_from_slice(&data_gva.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x03, //       mov  (%rbx),%rax
+        0x48, 0x83, 0xc0, 0x01, // add  $1,%rax
+        0x48, 0x89, 0x43, 0x08, // mov  %rax,0x8(%rbx)
+        0xf4,
+    ]);
+    g.load_code(WINDOW, code_gva, &code);
+    g.write_data(0, 8, 0x41);
+
+    assert_eq!(
+        g.run_until_exit(),
+        Exit::Hlt,
+        "isolation must not break the guest: demand paging, trap-and-emulate \
+         and the signal handler all cross the key boundary on every fault"
+    );
+    assert_eq!(g.vcpu.regs.rax, 0x42);
+    assert_eq!(g.read_data(8, 8), 0x42, "and its stores still land");
+    assert!(g.vcpu.shadow_fills >= 2, "faults were serviced with the key closed");
+}

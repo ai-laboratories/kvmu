@@ -50,10 +50,36 @@ echo "built: $KVMU_DIR/firecracker-kvmu"
 # Sanity: the binary should be carrying kvmu, not opening /dev/kvm.
 echo "kvmu symbols in the binary: $(strings "$KVMU_DIR/firecracker-kvmu" | grep -ci kvmu)"
 
+# The engine and the guest kernel evolve together: kernel/pvirq.py is a *guest*
+# patch, so an image older than it will not run under the current kvmu. Booting
+# a stale one panics in start_kernel with a direct-map CR2, which looks exactly
+# like an engine regression and is not one. Refuse rather than mislead.
+# `sysctl -w` does not survive a reboot, and without this the shadow window
+# cannot be reserved -- which surfaces inside Firecracker as an opaque
+# `VcpuFd(Error(1))` panic.
+FLOOR=$(cat /proc/sys/vm/mmap_min_addr)
+if [ "$FLOOR" -gt 4096 ]; then
+  echo "error: vm.mmap_min_addr is $FLOOR; a guest's boot addresses are below it." >&2
+  echo "       fix with: sudo sysctl -w vm.mmap_min_addr=4096" >&2
+  exit 1
+fi
+
+KERNEL="$KVMU_DIR/vmlinux-pvirq"
+if [ ! -f "$KERNEL" ]; then
+  echo "error: $KERNEL is missing. Build it with kernel/lowhalf.sh + kernel/pvirq.py." >&2
+  exit 1
+fi
+for patch in "$REPO"/kernel/*.sh "$REPO"/kernel/*.py "$REPO"/kernel/lowhalf.config; do
+  if [ "$patch" -nt "$KERNEL" ]; then
+    echo "error: $KERNEL is older than $(basename "$patch") -- rebuild the guest kernel." >&2
+    exit 1
+  fi
+done
+
 cat > "$KVMU_DIR/fc-kvmu.json" <<'EOF'
 {
   "boot-source": {
-    "kernel_image_path": "vmlinux-lowhalf-boots",
+    "kernel_image_path": "vmlinux-pvirq",
     "initrd_path": "initramfs.cpio.gz",
     "boot_args": "earlyprintk=ttyS0,keep console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"
   },

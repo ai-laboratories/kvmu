@@ -55,6 +55,7 @@ crates/kvmu/src/
   pit.rs      in-kernel 8254 timer (counters derived from real host time)
   pic.rs      in-kernel 8259 PIC pair
   ioapic.rs   in-kernel I/O APIC: GSI -> vector routing
+  pkey.rs     PKU isolation: VMM memory behind a protection key
   kvm.rs      KVM object model: Kvm/VmFd/VcpuFd/VcpuExit, guest-RAM adoption
   exit.rs     exit reasons, shaped to match kvm_run
 kernel/
@@ -81,7 +82,7 @@ is reproducible from `kernel/` against a pristine `linux-6.1` tarball.
 ## Commands
 
 ```bash
-cargo test --release                  # 128 tests, incl. real guest execution
+cargo test --release                  # 139 tests, incl. real guest execution
 cargo run --release --bin kvmu-demo   # native execution demo
 docker build -t kvmu-kbuild kernel/   # kernel build toolchain
 ```

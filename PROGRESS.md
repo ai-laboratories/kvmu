@@ -1828,11 +1828,13 @@ The low-half layout is what makes it checkable, since the user band
 `[512GB, 16TB)` is contiguous and disjoint from kernel text below it and the
 direct map, vmalloc and vmemmap above.
 
-What remains of the 1.8x is now dominated by port I/O: ~36k exits, two per
+What remains of the 1.8x looked at this point like port I/O: ~36k exits, two per
 console byte, since the boot log goes out through an 8250 one character at a
-time. That is a real cost but a well-understood one, and it is the guest's
-console configuration as much as kvmu's overhead -- the command line asks for
-both `earlyprintk` *and* `console=ttyS0`, so every line is emitted twice.
+time, and doubled again because the command line asks for both `earlyprintk`
+*and* `console=ttyS0`. It is the largest single slice by count. **But it was
+never checked against time, and when it finally was, it did not hold up** -- see
+"Where the remaining 1.8x actually goes" below for the instruction histogram and
+the cost model that replaced this guess.
 
 ### Dead end: mapping a command-line virtio GSI through ACPI
 
@@ -1885,6 +1887,12 @@ halts cleanly with it. This is a wart, not a blocker.
 
 ### Where the remaining ~2x actually sits
 
+> Superseded in part. The event counts below are sound, but the conclusion drawn
+> from them -- that console I/O is what is left -- came from counting exits and
+> never timing them. `KVMU_STATS=1` later showed exits are under half of all
+> traps. Read "Where the remaining 1.8x actually goes" below for the current
+> attribution.
+
 After the CR3 and port-0x80 fixes, one virtio-blk rootfs boot costs:
 
 | event | count |
@@ -1921,31 +1929,284 @@ caught:
 None of this is required for the Definition of Done, which boots from an
 initramfs with no drives.
 
-1. **virtio-net** — untried, and **blocked on the environment rather than the
-   code**: it needs a host TAP device, which needs `CAP_NET_ADMIN`. There is no
-   passwordless sudo here, and the one existing TAP is enslaved to `incusbr0`
-   (a live Incus container's networking), so it is not available to borrow.
-   Create one with `sudo ip tuntap add dev kvmu0 mode tap user $USER` to test.
-   The `irqfd`/`ioeventfd` paths it would exercise are the same ones virtio-blk
-   already proves.
+1. ~~**virtio-net**~~ — **working.** It was blocked on the environment, not the
+   code, and the code turned out to be right first try once a TAP existed:
+
+   ```
+   kvmu-net:   eth0  62:1c:92:9c:96:75
+   kvmu-net:   OK: 3 packets transmitted, 3 packets received, 0% packet loss
+   kvmu-net:   round-trip min/avg/max = 0.515/9.744/27.970 ms
+   kvmu-net:   172.30.0.1  0x1  0x2  ca:b2:bd:8e:e8:1c  *  eth0
+   kvmu-net:   TCP send OK
+   kvmu-net:   rx_packets=26 tx_packets=14
+   ```
+
+   The host received `hello-from-kvmu-guest` on a listening socket, so this is
+   bidirectional streaming, not just ICMP: both virtqueues and the interrupt
+   path work. Reproduce with `scripts/make-initramfs-net.sh` and
+   `$KVMU_DIR/fc-net.json`, after:
+
+   ```
+   sudo ip tuntap add dev kvmu0 mode tap user $USER
+   sudo ip addr add 172.30.0.1/24 dev kvmu0 && sudo ip link set kvmu0 up
+   ```
+
+   The average RTT is high (9.7ms, against ~0.1ms on real KVM) but the *minimum*
+   is 0.5ms, so this is first-packet cost -- ARP, shadow fills, and the driver's
+   first interrupts -- rather than steady-state throughput. Measuring that
+   properly is a follow-up.
 2. **`acpi=off`** is still required for command-line virtio devices. Mapping the
    GSI via `acpi_register_gsi()` at probe time was tried and does **not** fix it
    (see the dead end above) -- the mapping succeeds and the probe still fails, so
    the cause is elsewhere. The other route is Firecracker describing the device
    in the DSDT rather than on the command line.
 3. **SMP** — one vCPU only. IPIs and x2APIC are not implemented.
-4. **PKU isolation** — not started. kvmu is a bring-up tool, not a sandbox: a
-   guest shares the address space, so this is **not** safe for untrusted guests.
-5. **Performance** — **~2x** real KVM on wall time, memory at parity (66MB vs
-   62MB), after fixing the CR3 over-flush and the guest-RAM copy. What is left is
-   mostly port I/O: two exits per console byte, doubled because the guest asks
-   for both `earlyprintk` and `console=ttyS0`.
+4. **PKU isolation** — **working against unmodified Firecracker**, opt-in via
+   `KVMU_ISOLATE=1`. Read/write only: the execute hole stays open.
+
+   The hole, stated precisely: guest virtual addresses *are* host virtual
+   addresses (GVA == HVA is what makes the shadow MMU cheap), and the VMM lives
+   in the same address space. A guest that simply **names** a VMM address reaches
+   it -- no page-table entry, no shadow fill, no cooperation from kvmu. The CPU
+   just does the load. `without_isolation_a_guest_can_read_vmm_memory` asserts
+   exactly that, so the fix is demonstrably a fix rather than a claim.
+
+   `crates/kvmu/src/pkey.rs` closes it. VMM pages are tagged with a protection
+   key; `PKRU` denies that key for the duration of every guest run and re-opens
+   it on every trap. `wrpkru` is ~20 cycles with no TLB flush, so the boundary is
+   crossed on every entry and exit without the cost a page-table switch would
+   carry. Tested: an isolated guest reading a tagged VMM page gets
+   `Exit::Fault` naming the address it reached for, never the secret; and an
+   isolated guest still demand-pages, traps and emulates normally.
+
+   Three things made this work, each non-obvious:
+
+   * **`PKRU` gates data, not instruction fetch.** That is what lets the VMM's
+     own code be tagged and still execute while the key is closed -- otherwise
+     the handler could not run at all to re-open it.
+   * **The alternate signal stack must stay untagged**, because the trampoline
+     pushes to it before it can execute `wrpkru`. The trampoline re-opens the key
+     as its first act, for the same reason it restores the FS base there.
+   * **`sigreturn` restores `PKRU`** from the signal frame, so resuming a guest
+     re-closes the key with no work from us. Only the exit path has to re-open
+     it explicitly.
+
+   **The "multithreaded VMM makes this impossible" conclusion was wrong.** It
+   was recorded here for a while, on this reasoning: a fresh thread reports
+   `PKRU = 0x55555554` -- every non-zero key access-disabled -- and `pkey_alloc`
+   clears the bits only for the *calling* thread, so tagging makes every other
+   thread fault on its own stack. That much is true, and arming it did kill the
+   `kvmu-tick` thread on the trampoline's first instruction.
+
+   What it missed is that **`PKRU` is inherited across `pthread_create`**.
+   `scripts/probe-pkru-inherit.c` measures it directly:
+
+   ```
+   main at start    PKRU = 0x55555554
+     child thread   PKRU = 0x55555554  (created BEFORE pkey_alloc)
+   pkey_alloc -> 1
+   main after alloc PKRU = 0x55555550
+     child thread   PKRU = 0x55555550  (created AFTER pkey_alloc)
+     child thread   PKRU = 0x00000000, tagged page reads 42
+   ```
+
+   So the requirement is not "be single-threaded when tagging", which is
+   impossible by then -- it is "**allocate the key while single-threaded**", and
+   every thread the VMM later spawns inherits it open. Firecracker still has one
+   thread when it first touches KVM, so `Kvm::new()` is that moment;
+   `pkey::arm_early()` allocates there and tags nothing. The invariant travels
+   on the key itself (`alloc_single_threaded`) rather than being re-derived at
+   tagging time, when the answer has already changed. `pkey.rs` has a test.
+
+   Four things must stay untagged, and only the first was known:
+
+   * **every alternate signal stack in the process**, not just the arming
+     thread's -- the trampoline pushes to it before it can reach `wrpkru`, and
+     `sigaltstack` is per-thread while `pkey_mprotect` is process-wide;
+   * the **host stack the vCPU runs on**, because `Vcpu::run` parks a `ucontext`
+     there and every VM exit returns through `setcontext`, so tagging it breaks
+     the *exit* path;
+   * **guest RAM as the VMM maps it** -- `keep_open` covered the shadow window
+     and the arena, the addresses the *guest* names, but Firecracker maps the
+     same memfd into its own heap area to build boot params and drive virtio,
+     and tagging that locks the guest out of its own memory. Now skipped by
+     backing file (`kvmu-guest-ram`), so it stays right wherever the regions
+     land;
+   * the **Syscall User Dispatch selector**, which is the one that is easy to
+     miss because *the kernel* is what touches it. SUD makes the kernel read
+     that byte on every syscall, and kernel access to user memory honours PKRU.
+     Tagged, the first syscall dies in `do_syscall_user_dispatch` via
+     `force_fatal_sig` -- surfacing as SIGSEGV with `si_code = SI_KERNEL` and
+     `si_addr = 0`, which is a **#GP's** signature, not a protection key's, and
+     sends you hunting a privileged instruction that does not exist. It is
+     punched back to key 0 after tagging, so only that page reopens rather than
+     the whole segment it sits in.
+
+   With those three fixed, tagging completes (39 mappings) and **the guest boots
+   under a fully tagged VMM**: with `KVMU_ISOLATE=1 KVMU_ISOLATE_TAGONLY=1`,
+   which tags everything but never closes the key, the kernel gets as far as
+   `Dynamic Preempt: none`. That knob exists precisely to separate "tagging
+   broke something" from "running denied broke something", which are otherwise
+   indistinguishable from outside.
+
+   **This now works end to end.** With `KVMU_ISOLATE=1`, against unmodified
+   Firecracker:
+
+   ```
+   kvmu: PKU isolation armed, 33 mappings tagged
+   [    0.517774] Run /init as init process
+   [    2.851080] reboot: System halted
+   ```
+
+   33 VMM mappings carry the key, `PKRU` denies it for the whole of every guest
+   run (`denied=0x4`), and the guest boots to init and halts cleanly. Verified
+   by `smaps`: the `Vcpu` on the heap reports `ProtectionKey: 1` while the
+   shadow window, arena, alternate stack and SUD selector all report `0`.
+
+   Two bugs stood between the tagging working and the *running* working, and
+   both are worth keeping because neither presents anywhere near its cause.
+
+   **1. The failure was in tagging, not in denying.** `KVMU_ISOLATE_TAGONLY=1`
+   tags everything but never closes the key; it failed identically, while the
+   unisolated baseline booted with zero `DECLINED`. That split the variables.
+   Bisecting with `KVMU_ISOLATE_LIMIT` / `KVMU_ISOLATE_SKIP` then showed a
+   *single* 2MB anonymous mapping was fatal -- skip it and everything else could
+   be tagged. It was a **thread stack**, and the reason follows from
+   `scripts/probe-pku-signal.c`: the kernel cannot deliver a signal whose frame
+   lands on tagged memory. Our handler is process-wide, so any VMM thread can
+   take one, and a thread with no alternate stack gets its frame on the stack it
+   is standing on. Threads are now found via `/proc/<tid>/syscall` (whose
+   second-to-last field is the thread's SP -- `startstack` in `stat` is not
+   meaningful for pthreads) and their stacks skipped by name:
+
+   ```
+   kvmu: tag[-] ... SKIPPED, stack of 526052/kvmu-irqfd
+   kvmu: tag[-] ... SKIPPED, stack of 526051/kvmu-tick
+   kvmu: tag[-] ... SKIPPED, stack of 526050/fc_vcpu 0
+   kvmu: tag[-] ... SKIPPED, stack of 526043/firecracker-kvm
+   ```
+
+   Note where this surfaced: a fault at the *first instruction* of
+   `kvmu_signal_trampoline` on the **vCPU** thread, with a perfectly valid RSP,
+   caused by a mapping belonging to a different thread entirely.
+
+   **2. `sigreturn` reinstalls the denied `PKRU`.** With tagging fixed, the boot
+   died with `si_code = 4` (`SEGV_PKUERR` -- a real key violation this time) in
+   `exit_trampoline`, on `call *GOT[setcontext]`, faulting at exactly its own GOT
+   slot. The cause: `sigreturn` restores the `PKRU` saved when the signal was
+   taken, which is the **denied** value because the guest was running. The
+   `wrpkru` in the signal trampoline only covers the handler itself, so
+   everything after `sigreturn` on the exit path ran with the key shut, and the
+   first VMM memory `exit_trampoline` touches is its own GOT.
+
+   The fix is `kvmu_exit_trampoline_pku`, a four-instruction shim that opens the
+   key and jumps to `exit_trampoline`. `exit_to_host` selects it only when
+   isolation is armed -- decided *there*, where the answer is already known,
+   because a branch inside the shim would have to read VMM memory to know which
+   way to go. `wrpkru` clobbers only eax/ecx/edx, so the `vcpu` argument in RDI
+   survives.
+
+   What this does and does not claim: the guest can no longer **read or write**
+   kvmu's or Firecracker's memory. It can still *execute* their code, because
+   PKU has no execute bit. And tagging walks `/proc/self/maps` once, so memory
+   the VMM maps *after* arming stays reachable -- neither is closed here.
+
+   The remaining route, for the execute hole and for late mappings alike, is to
+   **keep the guest in its own address space** -- the only thing that closes
+   both, since PKU has no execute bit and no view of mappings made later.
+5. **Performance** — **1.8x** real KVM on wall time (1.07s vs 0.58s, best of
+   five), memory at parity (65MB both), after fixing the CR3 over-flush and the
+   guest-RAM copy. Attributed below; an earlier note here blamed port I/O, and
+   that was **measured to be wrong**.
 
 Reproduce with `scripts/fc-build-patched.sh`. Note the two host prerequisites it
 documents: the build deps (`libclang-dev`, `cmake`, `libseccomp-dev`) and
 `sudo sysctl -w vm.mmap_min_addr=4096`.
 
 ---
+
+### Where the remaining 1.8x actually goes
+
+`KVMU_STATS=1` makes the vCPU dump exit counts by kind, a port histogram, an
+emulated-instruction histogram, and TSC-timed handler seconds at the first
+`Hlt`. A full Firecracker boot to `reboot: System halted`:
+
+```
+kvmu stats: exits=70898 emulated=129825 fills=15982 exc=988 irq=65
+kvmu time:  153052 traps, 0.277s in handler (1.81 us/trap)
+  insn out               35457      insn swapgs            13256
+  insn in                35439      insn sysret             5449
+  insn ac_flag           19057      insn cli                 556
+  insn mov_to_cr3        18196      insn cpuid               403
+```
+
+So ~153k traps against a ~0.5s gap: **0.28s is inside our handler, and the
+remainder is the kernel's signal delivery and `sigreturn`** -- ~135k signals at
+the 1-2us a Linux signal round trip costs is 0.15-0.30s, which closes the budget
+without anything unaccounted for. The whole overhead is therefore
+
+```
+    gap  ~=  trap_count  x  ~4us
+```
+
+and **trap count is the only variable worth attacking**. No individual
+instruction's emulation is slow; there are simply a lot of traps.
+
+**Wall clock cannot resolve any single one of these -- do not try.** Run-to-run
+spread on this host is ±20%, about ±0.2s, and the model above says removing
+*half* the console traps should save ~0.14s. Measured, both configs, and the
+numbers say exactly that nothing is resolvable:
+
+| | exits | traps | handler | wall (best) |
+|---|---|---|---|---|
+| `fc-pvirq.json` | 70,898 | 153,052 | 0.277s | 1.07s |
+| `fc-noearly.json` | 35,945 | 120,254 | 0.352s | 1.04s |
+
+A 49% cut in exits moved wall time 3% and moved *handler* time up. That is not
+evidence the console is free -- it is evidence the experiment was underpowered.
+The earlier note in this file blamed port I/O for the remaining gap; port I/O is
+indeed the largest slice **by count**, but that claim had never been checked
+against time, and it cannot be checked this way. Compare trap counts and handler
+microseconds, which are stable, and reserve wall clock for changes big enough to
+clear 0.2s.
+
+What the histogram does show, and the old note never mentioned, is three trap
+sources that are pure overhead:
+
+* **`stac`/`clac` — 19,057.** Every `copy_{to,from}_user` brackets itself with
+  two SMAP flag toggles. At CPL 3 both are privileged, so each one is a full
+  signal round trip to flip one virtual RFLAGS bit.
+* **`mov %reg,%cr3` — 18,196.** Context switches. Each also invalidates the
+  shadow, and the refills are most of the 15,982 `fills` (an `mmap` apiece).
+* **`swapgs` — 13,256.** Twice per kernel entry/exit.
+
+**`stac`/`clac` are now gone -- fixed.** Not by emulating them better and not by
+patching the guest: by **not advertising SMAP in CPUID leaf 7**. Linux emits
+`stac` through `alternative("", __ASM_STAC, X86_FEATURE_SMAP)`, so a guest that
+sees no SMAP has every one of them patched to a NOP during early boot. One line
+in `default_cpuid()`, stock kernel machinery doing the work -- which is the
+guiding principle applied to performance rather than to correctness.
+
+```
+  before   153,052 traps   129,825 emulated   ac_flag 19,057
+  after    135,836 traps   112,073 emulated   ac_flag      0     (-11%)
+```
+
+Wall time did not visibly move, exactly as the model predicts (0.055s against a
+0.2s noise floor). Trap count is the measurement that showed it worked. The
+guest loses SMAP hardening, which is a real if minor cost, and loses nothing
+kvmu was providing: `Shadow` enforces SMAP only when the guest sets `CR4.SMAP`,
+which it now never does, so the walker and the guest still agree.
+
+Left, in value order:
+
+* **CR3, 18,196.** The biggest remaining non-console block and the most valuable,
+  because the trap is semantically necessary but the flush-and-refault behind it
+  is not: it also drives most of the 16k `fills`, one `mmap` apiece.
+* **`swapgs`, 13,256.** Paravirtualisable the same way `cli`/`sti`/`popfq`
+  already are in `pvirq.py` -- which is why `cli` is 556 and not 50,000.
+* **Console, 71k.** Largest by count, and the only one that needs no cleverness
+  at all: batch the LSR poll, or stop the guest asking for two consoles.
 
 ### Two entry-path bugs the shadow MMU exposed
 
@@ -2047,6 +2308,51 @@ with none of the `kernel/` patches applied.
 ---
 
 ## 9. Gotchas worth remembering
+
+* **Linux's default `PKRU` is `0x55555554` -- every non-zero key denied** -- and
+  it is inherited by new threads. `pkey_alloc(flags, 0)` opens the key for the
+  *calling thread only*. Any scheme that tags memory the whole process needs
+  must first open the key on every thread, including ones it did not create.
+* **The guest register file lives in VMM memory.** Closing a protection key in
+  Rust before calling `kvmu_guest_enter` therefore makes the entry asm unable to
+  read the registers it is about to load. The key has to be closed *inside* the
+  entry sequence, after everything has been staged onto the guest stack -- which
+  is why that asm now pushes RIP/RDI/RAX/RCX/RDX/RSI before `wrpkru` and pops
+  them after.
+
+* **A protection-key violation has its own `si_code`: `SEGV_PKUERR` (4)**, not
+  `SEGV_ACCERR`. A handler that only recognises `MAPERR`/`ACCERR` lets a PKU
+  denial fall through to the instruction decoder, which then reports a perfectly
+  ordinary `mov` as an unknown instruction -- the failure looks like a decoder
+  gap rather than the protection check doing its job.
+* **A memory fault the shadow MMU declines is the guest reaching outside its own
+  address space**, i.e. at the VMM. That is now reported as `Exit::Fault` naming
+  the address, rather than falling through to the privileged-instruction path.
+  Privileged instructions never arrive that way: they raise #GP, whose `si_code`
+  is `SI_KERNEL`.
+* **`pkey_mprotect` is process-wide, `PKRU` is per-thread.** Tagging from one
+  thread tags every other thread's memory too -- which under `cargo test` means
+  one test arming isolation breaks its concurrent neighbours. Tests tag a single
+  page and rely on the per-thread key close instead.
+
+* **`KVMU_DEBUG=` (empty) used to count as *on*.** `var_os().is_some()` is true
+  for an empty value, and shell wrappers routinely write
+  `KVMU_DEBUG="${KVMU_DEBUG:-}"`. The trace then interleaves with the guest's
+  own serial output, character by character, and a perfectly good boot looks
+  like garbage. `debug_enabled()` now requires a non-empty value.
+* **Only one guest kernel image should exist.** The engine and the guest kernel
+  evolve together -- `kernel/pvirq.py` is a *guest* patch -- so a stale image
+  against a current engine panics in `start_kernel` with a direct-map CR2, which
+  looks exactly like an engine regression and is not one. `$KVMU_DIR` used to
+  accumulate images; it now holds only `vmlinux-pvirq`, every `fc-*.json` names
+  it, and `fc-build-patched.sh` **refuses to boot an image older than anything
+  in `kernel/`**.
+* **`sysctl -w vm.mmap_min_addr=4096` does not survive a reboot**, and without
+  it `Shadow::reserve` fails with `EPERM` for any low window. That used to
+  surface as `Firecracker panicked ... VcpuFd(Error(1))`, which is close to
+  undiagnosable. `Shadow::reserve` now recognises the case and names the sysctl,
+  and `fc-build-patched.sh` checks the floor before it builds anything. Unit
+  tests no longer depend on it at all -- they read the live floor.
 
 * **`SIGSYS` from SUD is a trap, not a fault** — `syscall` already advanced RIP
   (return address in RCX). Do **not** skip forward. The `SIGSEGV`

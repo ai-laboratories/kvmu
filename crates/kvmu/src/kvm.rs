@@ -146,8 +146,29 @@ pub enum KvmError {
 #[derive(Debug, Default)]
 pub struct Kvm;
 
+/// The name guest RAM's memfd carries in `/proc/self/maps`.
+///
+/// Shared rather than spelled twice: PKU isolation identifies guest memory by
+/// this name so it can refuse to tag it, and a silent rename would re-introduce
+/// a bug that presents as the guest faulting on its own RAM.
+pub const GUEST_RAM_MEMFD: &std::ffi::CStr = c"kvmu-guest-ram";
+
+/// Whether the operator asked for PKU isolation.
+///
+/// Read in two places that must agree -- the key is allocated in `Kvm::new` and
+/// used in `create_vcpu` -- so the test lives in one function.
+pub fn isolation_requested() -> bool {
+    std::env::var_os("KVMU_ISOLATE").is_some_and(|v| !v.is_empty())
+}
+
 impl Kvm {
+    /// Firecracker's first contact with KVM -- and the last moment it is still
+    /// single-threaded, which is the only moment the isolation key can usefully
+    /// be allocated. See [`crate::pkey::arm_early`]; nothing is tagged here.
     pub fn new() -> Result<Kvm, KvmError> {
+        if isolation_requested() {
+            crate::pkey::arm_early();
+        }
         Ok(Kvm)
     }
 
@@ -321,6 +342,13 @@ impl VmFd {
         // Without this the guest sees the *host* CPU, because `cpuid` simply
         // does not trap. Nothing else reports the mistake.
         vcpu.enable_cpuid_faulting();
+
+        // Opt-in for now. Tagging is process-wide and anything the VMM maps
+        // afterwards stays reachable, so this is not yet a claim that a hostile
+        // guest is contained -- see PROGRESS.md.
+        if isolation_requested() {
+            vcpu.request_pkey_isolation();
+        }
 
         if vm.irqchip {
             vcpu.attach_lapic();
@@ -698,6 +726,10 @@ impl VcpuFd {
             let exit = self.vcpu.run();
             match exit {
                 Exit::Hlt => {
+                    if !self.halted && std::env::var_os("KVMU_STATS").is_some_and(|v| !v.is_empty())
+                    {
+                        eprint!("{}", self.vcpu.stats());
+                    }
                     // Park rather than surfacing an exit Firecracker treats as
                     // an error. The wait itself is handled at the top of the
                     // loop, which is also where the clock is advanced.
@@ -778,7 +810,7 @@ impl VcpuFd {
 /// # Safety
 /// `addr..addr+size` must be a live mapping owned by this process.
 unsafe fn adopt_region(addr: u64, size: u64) -> io::Result<RawFd> {
-    let fd = libc::memfd_create(c"kvmu-guest-ram".as_ptr(), libc::MFD_CLOEXEC);
+    let fd = libc::memfd_create(GUEST_RAM_MEMFD.as_ptr(), libc::MFD_CLOEXEC);
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }

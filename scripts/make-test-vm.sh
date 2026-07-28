@@ -7,20 +7,25 @@
 #   then: ssh -i <workdir>/id_vm -p 2222 dev@127.0.0.1
 set -euo pipefail
 
-WORK="${1:-/tmp/kvmu-vm}"
-IMG_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+# Not /tmp: a reboot wiped the working set once already (see PROGRESS.md).
+WORK="${1:-${KVMU_VM_DIR:-$HOME/.cache/kvmu-vm}}"
+# Debian 13. The distro is not arbitrary -- the demo copies a Firecracker built
+# on the host straight into the guest rather than rebuilding there, so the
+# guest's glibc must be at least the host's (2.39 here; trixie ships 2.41).
+# Debian 12 has 2.36 and the binary will not load.
+IMG_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
 
 mkdir -p "$WORK"
 cd "$WORK"
 
-if [[ ! -f noble.img ]]; then
-  echo "==> downloading Ubuntu cloud image"
-  wget -q --show-progress -O noble.img "$IMG_URL"
+if [[ ! -f base.img ]]; then
+  echo "==> downloading Debian 13 cloud image"
+  wget -q --show-progress -O base.img "$IMG_URL"
 fi
 
 if [[ ! -f disk.qcow2 ]]; then
   echo "==> creating overlay disk"
-  qemu-img create -f qcow2 -F qcow2 -b noble.img disk.qcow2 20G >/dev/null
+  qemu-img create -f qcow2 -F qcow2 -b "$WORK/base.img" disk.qcow2 20G >/dev/null
 fi
 
 if [[ ! -f id_vm ]]; then

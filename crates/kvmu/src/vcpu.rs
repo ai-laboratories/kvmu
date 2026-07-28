@@ -238,7 +238,7 @@ fn debug_enabled() -> bool {
 /// Publish the debug flag. Host context only.
 fn init_debug_flag() {
     DEBUG_ON.store(
-        std::env::var_os("KVMU_DEBUG").is_some(),
+        debug_enabled(),
         std::sync::atomic::Ordering::Relaxed,
     );
 }
@@ -288,13 +288,10 @@ core::arch::global_asm!(
     ".globl kvmu_guest_enter",
     ".hidden kvmu_guest_enter",
     "kvmu_guest_enter:",
+    // rdi = &Regs, esi = the PKRU value to install before entering the guest.
     "pushq 136(%rdi)", // guest RFLAGS via the host stack...
     "popfq",           // ...loaded before any flag-setting work
-    "movq 0(%rdi), %rax",
     "movq 8(%rdi), %rbx",
-    "movq 16(%rdi), %rcx",
-    "movq 24(%rdi), %rdx",
-    "movq 32(%rdi), %rsi",
     "movq 48(%rdi), %rbp",
     "movq 64(%rdi), %r8",
     "movq 72(%rdi), %r9",
@@ -305,8 +302,31 @@ core::arch::global_asm!(
     "movq 112(%rdi), %r14",
     "movq 120(%rdi), %r15",
     "movq 56(%rdi), %rsp",  // switch to the guest stack
+    // Everything still needed from the register file goes onto the *guest*
+    // stack now, while the VMM's memory is still readable. Under PKU isolation
+    // `Regs` lives behind the protection key, so nothing may be read from it
+    // after `wrpkru` below -- which is exactly the bug that closing the key in
+    // Rust, before this function, produced.
     "pushq 128(%rdi)",      // guest RIP becomes the return address
-    "movq 40(%rdi), %rdi",  // RDI last: it held the pointer
+    "pushq 40(%rdi)",       // guest RDI
+    "pushq 0(%rdi)",        // guest RAX
+    "pushq 16(%rdi)",       // guest RCX
+    "pushq 24(%rdi)",       // guest RDX
+    "pushq 32(%rdi)",       // guest RSI (esi still holds the PKRU value)
+    // Close the VMM away. Read of the armed flag is safe: the key is still open.
+    "cmpb $0, kvmu_pkru_armed(%rip)",
+    "je 4f",
+    "movl %esi, %eax",
+    "xorl %ecx, %ecx",
+    "xorl %edx, %edx",
+    "wrpkru",
+    "4:",
+    // From here on only the guest stack is touched, which is guest memory.
+    "popq %rsi",
+    "popq %rdx",
+    "popq %rcx",
+    "popq %rax",
+    "popq %rdi",
     "ret",                  // "vmenter"
     ".globl kvmu_guest_enter_end",
     ".hidden kvmu_guest_enter_end",
@@ -338,19 +358,40 @@ core::arch::global_asm!(
     ".globl kvmu_signal_trampoline",
     ".hidden kvmu_signal_trampoline",
     "kvmu_signal_trampoline:",
-    // Re-allow syscalls *first*, before the arch_prctl below. Under SUD the
-    // selector is still BLOCK on entry, so that syscall would trap straight
-    // back into this trampoline and recurse until the process dies. It is a
-    // plain byte store, so it needs no syscall of its own.
-    "movb $0, {sud}(%rip)",
+    // The C arguments must be saved before anything below clobbers them:
+    // `wrpkru` takes eax/ecx/edx, and rdx is the ucontext.
     "pushq %rdi",                          // sig
     "pushq %rsi",                          // siginfo
     "pushq %rdx",                          // ucontext
-    "movq %rsp, %rax",
-    "andq $-0x100000, %rax",               // base of the 1MB-aligned alt stack
-    "cmpl $0x6b766d75, (%rax)",            // "kvmu"
+    // Locate this thread's alternate signal stack by masking RSP. r11 rather
+    // than rax because rax is needed for `wrpkru`, and the guest's r11 is
+    // already saved in the ucontext.
+    "movq %rsp, %r11",
+    "andq $-0x100000, %r11",
+    "cmpl $0x6b766d75, (%r11)",            // "kvmu"
+    "jne 7f",
+    // Re-open the VMM's protection key. This must precede *every* access to VMM
+    // memory below -- including the SUD selector, which is an ordinary global
+    // and therefore behind the key. The flag lives in the alt stack because a
+    // global could not be read here at all.
+    "cmpl $0, 16(%r11)",
+    "je 7f",
+    "xorl %eax, %eax",
+    "xorl %ecx, %ecx",
+    "xorl %edx, %edx",
+    "wrpkru",
+    "7:",
+    // Re-allow syscalls before the handler runs. Under SUD the selector is
+    // still BLOCK on entry, so a syscall would trap straight back into this
+    // trampoline and recurse until the process dies. A plain byte store, so it
+    // needs no syscall of its own.
+    "movb $0, {sud}(%rip)",
+    // Restore the host FS base, without which the handler's first TLS access
+    // faults: the guest can clear FS_BASE with a null selector load, which is
+    // legal at CPL 3 and never traps.
+    "cmpl $0x6b766d75, (%r11)",
     "jne 2f",
-    "movq 8(%rax), %rax",                  // saved host FS base
+    "movq 8(%r11), %rax",
     "wrfsbase %rax",                       // one instruction, no syscall
     "2:",
     "popq %rdx",
@@ -382,6 +423,26 @@ core::arch::global_asm!(
     options(att_syntax)
 );
 
+/// Every alternate signal stack installed in this process.
+///
+/// Needed because `sigaltstack` is per-thread while `pkey_mprotect` is
+/// process-wide: PKU isolation is armed on one thread but must leave *all* of
+/// them reachable, and a thread-local cannot see the others.
+static ALL_ALT_STACKS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Set once PKU isolation is armed, so the signal trampoline knows whether it
+/// may execute `wrpkru` at all, on the **entry** path.
+///
+/// A plain global is fine here because guest entry still has the key open when
+/// it reads this. The *trap* path cannot use it -- a global is itself behind the
+/// key -- so the trampoline reads an equivalent flag from the untagged
+/// alternate stack instead.
+#[no_mangle]
+static mut kvmu_pkru_armed: u8 = 0;
+
+/// Offset in the alt-stack header of the trap path's copy of the armed flag.
+const ALT_STACK_PKRU_ARMED: usize = 16;
+
 /// Size and alignment of the alternate signal stack. The alignment is what lets
 /// the trampoline find the stack's base from RSP alone.
 const ALT_STACK_SIZE: usize = 1 << 20;
@@ -389,16 +450,105 @@ const ALT_STACK_SIZE: usize = 1 << 20;
 const ALT_STACK_MAGIC: u32 = 0x6b76_6d75; // "kvmu"
 
 const ARCH_GET_FS: c_int = 0x1003;
-const ARCH_SET_FS: c_int = 0x1002;
 
 extern "C" {
     fn kvmu_signal_trampoline();
     /// Load a full guest register file and begin executing guest code.
     /// Never returns: control comes back only through a trap.
-    fn kvmu_guest_enter(regs: *const Regs) -> !;
+    fn kvmu_guest_enter(regs: *const Regs, pkru: u32) -> !;
     /// One past the last byte of [`kvmu_guest_enter`], so the signal handler can
     /// recognise a fault taken inside the entry sequence itself.
     fn kvmu_guest_enter_end();
+}
+
+/// Whether the statistics histograms are being collected. Off by default: the
+/// hash-map update is small but it sits on the trap path, which is the very
+/// thing being measured.
+fn stats_enabled() -> bool {
+    std::env::var_os("KVMU_STATS").is_some_and(|v| !v.is_empty())
+}
+
+/// A stable name per instruction kind, for the histogram.
+fn insn_name(i: &Insn) -> &'static str {
+    match i {
+        Insn::Hlt => "hlt",
+        Insn::In { .. } => "in",
+        Insn::Out { .. } => "out",
+        // Split by register: these are the largest non-exit trap source in a
+        // boot, and which control register it is decides what to do about it.
+        Insn::MovFromCr { cr, .. } => match cr {
+            0 => "mov_from_cr0",
+            3 => "mov_from_cr3",
+            4 => "mov_from_cr4",
+            _ => "mov_from_crN",
+        },
+        Insn::MovToCr { cr, .. } => match cr {
+            0 => "mov_to_cr0",
+            3 => "mov_to_cr3",
+            4 => "mov_to_cr4",
+            _ => "mov_to_crN",
+        },
+        Insn::MovFromDr { .. } | Insn::MovToDr { .. } => "mov_dr",
+        Insn::MovToSeg { .. } => "mov_to_seg",
+        Insn::MovFromSeg { .. } => "mov_from_seg",
+        Insn::Rdmsr => "rdmsr",
+        Insn::Wrmsr => "wrmsr",
+        Insn::Rdtsc | Insn::Rdtscp => "rdtsc",
+        Insn::Cpuid => "cpuid",
+        Insn::Cli => "cli",
+        Insn::Sti => "sti",
+        Insn::Swapgs => "swapgs",
+        Insn::Wbinvd | Insn::Invd => "wbinvd",
+        Insn::Lgdt(_) => "lgdt",
+        Insn::Lidt(_) => "lidt",
+        Insn::Sgdt | Insn::Sidt => "sgdt",
+        Insn::Lmsw | Insn::Smsw => "msw",
+        Insn::Invlpg(_) => "invlpg",
+        Insn::Ltr | Insn::Lldt | Insn::Str | Insn::Sldt | Insn::LtrReg(_) => "tr_ldt",
+        Insn::Clac | Insn::Stac => "ac_flag",
+        Insn::Iret => "iret",
+        Insn::Lret { .. } => "lret",
+        Insn::Sysret => "sysret",
+        Insn::Xgetbv | Insn::Xsetbv => "xcr",
+        Insn::Ud2 => "ud2",
+        Insn::NotPrivileged => "not_privileged",
+    }
+}
+
+/// Read the timestamp counter. Used only for accounting, so the lack of a
+/// serialising instruction around it does not matter.
+#[inline]
+fn rdtsc() -> u64 {
+    // SAFETY: rdtsc is unprivileged and has no side effects.
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// Coarse classification of a VM exit, for accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    Io = 0,
+    Mmio = 1,
+    Hlt = 2,
+    Syscall = 3,
+    PageFault = 4,
+    Other = 5,
+}
+
+impl ExitKind {
+    pub const COUNT: usize = 6;
+    pub const NAMES: [&'static str; Self::COUNT] =
+        ["io", "mmio", "hlt", "syscall", "pagefault", "other"];
+
+    fn of(e: &Exit) -> ExitKind {
+        match e {
+            Exit::Io { .. } => ExitKind::Io,
+            Exit::Mmio { .. } => ExitKind::Mmio,
+            Exit::Hlt => ExitKind::Hlt,
+            Exit::Syscall { .. } => ExitKind::Syscall,
+            Exit::PageFault { .. } => ExitKind::PageFault,
+            _ => ExitKind::Other,
+        }
+    }
 }
 
 /// What a host page fault turned out to be.
@@ -828,6 +978,11 @@ impl Drop for Arena {
 }
 
 thread_local! {
+    /// This thread's alternate signal stack, as `(base, len)`. Recorded because
+    /// PKU isolation must leave it untagged -- the trampoline pushes to it
+    /// before it can re-open the key.
+    static ALT_STACK_RANGE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+
     /// Whether this thread has the alternate signal stack installed.
     ///
     /// `sigaltstack` is **per-thread**, but `sigaction` is process-wide. A vCPU
@@ -869,10 +1024,37 @@ pub struct Vcpu {
     pub injected_exceptions: u64,
     /// Counts asynchronous interrupts vectored into the guest.
     pub injected_interrupts: u64,
+    /// TSC cycles spent inside the trap handler, and how many traps that was.
+    ///
+    /// This is the number that matters for the wall-clock gap against real KVM:
+    /// everything else the guest does runs natively at full speed, so the only
+    /// time kvmu can be spending is here.
+    pub handler_cycles: u64,
+    pub handler_traps: u64,
+    /// Exits handed to the VMM, by kind. Indexed by [`ExitKind`].
+    ///
+    /// Separate from the emulate counters because these are the expensive ones:
+    /// an exit unwinds to `run()` and back, where an emulated instruction
+    /// returns through `sigreturn` without leaving the kernel's signal path.
+    pub exits: [u64; ExitKind::COUNT],
+    /// Port-I/O exits by port, for the handful of ports that dominate a boot.
+    pub io_exits: std::collections::HashMap<u16, u64>,
+    /// Emulated instructions by mnemonic. These are 84% of all traps, so this is
+    /// the histogram that says what is worth paravirtualising next.
+    pub insn_counts: std::collections::HashMap<&'static str, u64>,
     /// The most recently delivered interrupt vector, so a LAPIC EOI can be
     /// attributed back to the I/O APIC line that raised it.
     last_vector: Option<u8>,
     irq: IrqLine,
+    /// Set when isolation should be armed, but the vCPU has not run yet.
+    ///
+    /// Arming has to happen on the thread that enters the guest, because it
+    /// must keep that thread's alternate signal stack untagged -- and a VMM
+    /// typically creates its vCPUs on one thread and runs them on another.
+    isolation_requested: bool,
+    /// PKU isolation, once armed. While the guest runs, the VMM's own pages are
+    /// unreachable to it.
+    isolation: Option<crate::pkey::GuestIsolation>,
     /// In-kernel local APIC. Firecracker requires an in-kernel irqchip, so when
     /// this is present LAPIC accesses are serviced here and never reach the VMM.
     lapic: Option<crate::lapic::Lapic>,
@@ -937,8 +1119,15 @@ impl Vcpu {
             shadow_fills: 0,
             injected_exceptions: 0,
             injected_interrupts: 0,
+            handler_cycles: 0,
+            handler_traps: 0,
+            exits: [0; ExitKind::COUNT],
+            io_exits: std::collections::HashMap::new(),
+            insn_counts: std::collections::HashMap::new(),
             last_vector: None,
             irq: IrqLine::new(),
+            isolation_requested: false,
+            isolation: None,
             lapic: None,
             pit: None,
             pic: None,
@@ -989,6 +1178,7 @@ impl Vcpu {
             arch_prctl(ARCH_GET_FS, &mut fs_base as *mut u64 as libc::c_ulong);
             (base as *mut u32).write(ALT_STACK_MAGIC);
             ((base + 8) as *mut u64).write(fs_base);
+            ((base + ALT_STACK_PKRU_ARMED) as *mut u32).write(0);
             HOST_FS.with(|f| f.set(fs_base));
 
             let ss = libc::stack_t {
@@ -997,6 +1187,17 @@ impl Vcpu {
                 ss_size: ALT_STACK_SIZE,
             };
             libc::sigaltstack(&ss, std::ptr::null_mut());
+            ALT_STACK_RANGE.with(|r| r.set((raw as u64, (ALT_STACK_SIZE * 2) as u64)));
+            // Also record it process-wide. `ALT_STACK_RANGE` is thread-local, so
+            // it can only ever tell PKU isolation about *this* thread's stack --
+            // but the signal handler is process-wide, and kvmu's helper threads
+            // install their own. Tagging one of those breaks signal delivery on
+            // that thread, which surfaces as a fault on the vCPU with a valid
+            // RSP and no obvious connection to the thread at fault.
+            ALL_ALT_STACKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((raw as u64, raw as u64 + (ALT_STACK_SIZE * 2) as u64));
         }
         ALT_STACK.with(|f| f.set(true));
     }
@@ -1098,6 +1299,21 @@ impl Vcpu {
         // created this vCPU, and the alternate signal stack is per-thread.
         Self::ensure_alt_stack();
 
+        // Arm isolation here, not at creation: tagging must leave *this*
+        // thread's alternate stack open, and this is the first moment it exists.
+        if self.isolation_requested && self.isolation.is_none() {
+            self.isolation_requested = false;
+            match self.enable_pkey_isolation() {
+                // Unconditional: this is a change in what the guest can reach,
+                // and it was previously behind `debug_enabled()`, whose flag is
+                // published later -- so the one line proving isolation engaged
+                // never appeared, and an armed run looked exactly like an
+                // unarmed one.
+                Ok(n) => eprintln!("kvmu: PKU isolation armed, {n} mappings tagged"),
+                Err(e) => eprintln!("kvmu: PKU isolation unavailable ({e}); continuing without"),
+            }
+        }
+
         // So is Syscall User Dispatch, and for the same reason as CPUID
         // faulting: arming it where the vCPU was *constructed* would leave the
         // thread that actually runs the guest without it, and then a guest
@@ -1123,6 +1339,11 @@ impl Vcpu {
 
             if std::ptr::read_volatile(&self.returning) {
                 CURRENT.with(|c| c.set(std::ptr::null_mut()));
+                // Hand the VMM its own memory back first: everything below
+                // this point is VMM data.
+                if let Some(iso) = self.isolation.as_ref() {
+                    iso.allow();
+                }
                 // Hand GS back to the host, and let host code use `cpuid`
                 // again, before any VMM code runs on this thread.
                 Self::set_host_gs_base(0);
@@ -1146,9 +1367,16 @@ impl Vcpu {
             }
 
             // "vmenter": restore the complete guest register file and run.
+            //
+            // The PKRU value is passed in rather than installed here: the entry
+            // asm must read `self.regs` *before* closing the key, because
+            // `Regs` itself lives in VMM memory. `sigreturn` restores this value
+            // when resuming the guest after a trap, since Linux saves PKRU in
+            // the signal frame -- so only the exit path re-opens explicitly.
+            let pkru = self.isolation.as_ref().map(|i| i.denied()).unwrap_or(0);
             IN_HANDLER.store(false, std::sync::atomic::Ordering::Relaxed);
             self.arm_sud();
-            kvmu_guest_enter(&self.regs);
+            kvmu_guest_enter(&self.regs, pkru);
         }
     }
 
@@ -1169,6 +1397,10 @@ impl Vcpu {
         if debug_enabled() {
             eprintln!("kvmu: EXIT {exit:?} (guest rip={:#x})", self.regs.rip);
         }
+        self.exits[ExitKind::of(&exit) as usize] += 1;
+        if let Exit::Io { port, .. } = exit {
+            *self.io_exits.entry(port).or_insert(0) += 1;
+        }
         self.pending_exit = Some(exit);
         std::ptr::write_volatile(&mut self.returning, true);
 
@@ -1179,7 +1411,23 @@ impl Vcpu {
         let sp = ((host_rsp - 4096) & !0xfu64) - 8;
 
         let g = &mut (*uc).uc_mcontext.gregs;
-        g[libc::REG_RIP as usize] = exit_trampoline as *const () as libc::greg_t;
+        // Under PKU isolation the exit path must re-open the key *before* it
+        // touches any VMM memory, and it cannot rely on the trampoline having
+        // done so: `sigreturn` reinstalls the `PKRU` that was saved when the
+        // signal was taken -- which is the *denied* value, because the guest was
+        // running. The `wrpkru` in `kvmu_signal_trampoline` only covers the
+        // handler itself.
+        //
+        // So pick the entry point here, where we already know whether isolation
+        // is armed, rather than making the trampoline read a flag it could not
+        // reach with the key shut. Measured: without this the exit faults with
+        // `SEGV_PKUERR` on `call *GOT[setcontext]` -- the *first* VMM memory
+        // `exit_trampoline` touches is its own GOT slot.
+        g[libc::REG_RIP as usize] = if self.isolation.is_some() {
+            kvmu_exit_trampoline_pku as *const () as libc::greg_t
+        } else {
+            exit_trampoline as *const () as libc::greg_t
+        };
         g[libc::REG_RSP as usize] = sp as libc::greg_t;
         g[libc::REG_RDI as usize] = (self as *mut Vcpu) as libc::greg_t;
     }
@@ -1428,6 +1676,175 @@ impl Vcpu {
     /// A clone of this vCPU's interrupt line, for a timer thread or irqchip.
     pub fn irq_line(&self) -> IrqLine {
         self.irq.clone()
+    }
+
+    /// Put the VMM's memory behind a protection key, so the guest cannot read
+    /// or write it.
+    ///
+    /// Must be called *after* the shadow window and arena exist, because those
+    /// are precisely what has to stay reachable. Everything else this process
+    /// has mapped -- kvmu's and the VMM's code, heap, stacks and globals -- is
+    /// tagged, and the key is closed for the duration of every guest run.
+    ///
+    /// Returns the number of mappings tagged. `Err` means the host lacks PKU;
+    /// the caller may carry on without isolation, which is what kvmu did before
+    /// this existed.
+    ///
+    /// **Process-wide.** Tagging walks `/proc/self/maps`, so it affects every
+    /// thread, not just this vCPU. Only the closing of the key (`PKRU`) is
+    /// per-thread. A process hosting more than one vCPU must therefore arm this
+    /// once, with every vCPU's window in `keep_open`.
+    pub fn enable_pkey_isolation(&mut self) -> std::io::Result<usize> {
+        // Prefer the key allocated in `Kvm::new()` while the VMM was still
+        // single-threaded. Allocating a fresh one here would succeed and then
+        // kill every thread the VMM has spawned since, because `pkey_alloc`
+        // opens the key only for the calling thread.
+        let iso = match crate::pkey::early() {
+            Some(iso) => iso,
+            None => crate::pkey::GuestIsolation::new()?,
+        };
+
+        // Everything the guest legitimately touches, plus the one piece of VMM
+        // memory the trap path needs before it can re-open the key.
+        let mut keep = vec![(self.arena.base(), self.arena.base() + self.arena.len() as u64)];
+        if let Some(sh) = self.shadow.as_ref() {
+            keep.push((sh.base(), sh.base() + sh.len()));
+        }
+        // Every alternate signal stack in the process, not just this thread's.
+        keep.extend(ALL_ALT_STACKS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+
+        // The host stack this vCPU runs on. `Vcpu::run` parks a `ucontext` here
+        // and every VM exit returns through `setcontext`, so tagging it breaks
+        // the *exit* path -- which presents as a fault in the signal trampoline
+        // with a perfectly valid RSP, nowhere near the code that is at fault.
+        // Bisecting `KVMU_ISOLATE_SKIP` is what found it.
+        if let Some((lo, hi)) = crate::pkey::current_stack_range() {
+            keep.push((lo, hi));
+        }
+
+        // Note the Syscall User Dispatch selector is *not* listed here. It has
+        // to stay reachable too, but it lives inside kvmu's data segment, and
+        // `keep_open` skips whole mappings -- naming it here would leave the
+        // entire `.data`/`.bss` untagged. It is punched out individually below.
+
+        // SAFETY: `keep` names the arena, the shadow window and this thread's
+        // alternate signal stack, which is everything the trap path touches
+        // before `wrpkru` re-opens the key.
+        let tagged = unsafe { iso.tag_vmm_memory(&keep)? };
+
+
+        // Re-open the one page the *kernel* has to reach: the Syscall User
+        // Dispatch selector.
+        //
+        // SUD makes the kernel read this byte on **every syscall** to decide
+        // whether to allow it or raise SIGSYS, and kernel access to user memory
+        // honours PKRU -- the same property `pkey.rs`'s own `readable()` test
+        // relies on. Leave it tagged and the first syscall taken while the key
+        // is closed dies in `do_syscall_user_dispatch` via `force_fatal_sig`,
+        // which surfaces as SIGSEGV with `si_code = SI_KERNEL` and
+        // `si_addr = 0`. That is a #GP's signature, not a PKU violation's, so
+        // it sends you hunting a privileged instruction that does not exist.
+        // The signal trampoline also stores to it before reaching `wrpkru` on
+        // the path where the key is not armed.
+        //
+        // Done after tagging rather than via `keep_open` so only this page is
+        // reopened instead of the whole segment it sits in. It leaks nothing:
+        // the byte holds the ALLOW/BLOCK flag the guest's own syscalls already
+        // drive.
+        // SAFETY: our own data segment, re-protected with the default key.
+        unsafe {
+            let page = (&SUD_SELECTOR as *const _ as u64) & !0xfff;
+            if libc::syscall(
+                libc::SYS_pkey_mprotect,
+                page as usize,
+                0x1000usize,
+                (libc::PROT_READ | libc::PROT_WRITE) as usize,
+                0usize,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+
+        self.arm_isolation(iso);
+        Ok(tagged)
+    }
+
+    /// Close an already-prepared key around every guest run, without tagging
+    /// anything.
+    ///
+    /// Separated from [`enable_pkey_isolation`] because tagging is process-wide
+    /// while `PKRU` is per-thread: a caller that wants to protect one specific
+    /// range, or that manages tagging itself, needs the second half only.
+    pub fn arm_isolation(&mut self, iso: crate::pkey::GuestIsolation) {
+        // Both paths need telling, and they read from different places: guest
+        // entry from a global (key still open), the trap path from the untagged
+        // alternate stack (key closed).
+        // SAFETY: single words, read by asm on every entry and every trap.
+        unsafe {
+            kvmu_pkru_armed = 1;
+            let (alt_base, alt_len) = ALT_STACK_RANGE.with(|r| r.get());
+            assert!(alt_len != 0, "isolation must be armed on the thread that runs the guest");
+            let base = (alt_base as usize).next_multiple_of(ALT_STACK_SIZE);
+            ((base + ALT_STACK_PKRU_ARMED) as *mut u32).write(1);
+        }
+        self.isolation = Some(iso);
+    }
+
+    /// Ask for isolation to be armed the first time this vCPU runs.
+    ///
+    /// Deferred rather than immediate because [`enable_pkey_isolation`] must run
+    /// on the thread that will enter the guest.
+    pub fn request_pkey_isolation(&mut self) {
+        self.isolation_requested = true;
+    }
+
+    /// One-line-per-category summary of where the vCPU's time went.
+    ///
+    /// Exits are the expensive events: each unwinds to `run()` and back, where
+    /// an emulated instruction returns through `sigreturn` without ever leaving
+    /// the kernel's signal path. Counting them separately is what makes a
+    /// wall-clock gap attributable instead of a guess.
+    pub fn stats(&self) -> String {
+        let total: u64 = self.exits.iter().sum();
+        // Calibrate the TSC against the monotonic clock, so handler time can be
+        // quoted in seconds and compared against wall time directly.
+        let hz = {
+            let t0 = rdtsc();
+            let w0 = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let dt = rdtsc() - t0;
+            (dt as f64 / w0.elapsed().as_secs_f64()) as u64
+        };
+        let secs = self.handler_cycles as f64 / hz as f64;
+        let mut out = format!(
+            "kvmu stats: exits={total} emulated={} fills={} exc={} irq={}\n\
+             kvmu time:  {} traps, {:.3}s in handler ({:.2} us/trap)\n",
+            self.emulated_insns, self.shadow_fills, self.injected_exceptions,
+            self.injected_interrupts,
+            self.handler_traps, secs,
+            secs * 1e6 / self.handler_traps.max(1) as f64,
+        );
+        for (i, n) in self.exits.iter().enumerate() {
+            if *n > 0 {
+                out += &format!("  exit {:<10} {n:>8}\n", ExitKind::NAMES[i]);
+            }
+        }
+        let mut insns: Vec<_> = self.insn_counts.iter().collect();
+        insns.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (name, n) in insns.into_iter().take(10) {
+            out += &format!("  insn {name:<14} {n:>8}\n");
+        }
+        let mut ports: Vec<_> = self.io_exits.iter().collect();
+        ports.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (port, n) in ports.into_iter().take(6) {
+            out += &format!("  port {port:#06x}   {n:>8}\n");
+        }
+        out
+    }
+
+    pub fn isolation(&self) -> Option<&crate::pkey::GuestIsolation> {
+        self.isolation.as_ref()
     }
 
     /// Attach an in-kernel local APIC wired to this vCPU's interrupt line.
@@ -1973,6 +2390,20 @@ impl Vcpu {
     /// # Safety
     /// `uc` must be the live `ucontext` for the current signal.
     unsafe fn on_trap(&mut self, sig: c_int, info: *mut libc::siginfo_t, uc: *mut libc::ucontext_t) {
+        let t0 = rdtsc();
+        self.on_trap_inner(sig, info, uc);
+        self.handler_cycles += rdtsc().wrapping_sub(t0);
+        self.handler_traps += 1;
+    }
+
+    /// # Safety
+    /// As [`on_trap`].
+    unsafe fn on_trap_inner(
+        &mut self,
+        sig: c_int,
+        info: *mut libc::siginfo_t,
+        uc: *mut libc::ucontext_t,
+    ) {
         if sig == KICK_SIGNAL {
             // Asynchronous, and signals are delivered between instructions, so
             // RIP is already at a boundary and the frame we build is coherent.
@@ -2081,8 +2512,13 @@ impl Vcpu {
             // from <asm-generic/siginfo.h>.
             const SEGV_MAPERR: c_int = 1;
             const SEGV_ACCERR: c_int = 2;
+            // A protection-key violation reports its own si_code rather than
+            // SEGV_ACCERR. Omitting it makes a PKU denial fall through to the
+            // instruction decoder, which then reports a perfectly ordinary
+            // `mov` as an unknown instruction.
+            const SEGV_PKUERR: c_int = 4;
             let code = (*info).si_code;
-            if code == SEGV_MAPERR || code == SEGV_ACCERR {
+            if code == SEGV_MAPERR || code == SEGV_ACCERR || code == SEGV_PKUERR {
                 match self.service_fault(uc, (*info).si_addr() as u64, true) {
                     FaultOutcome::Filled => return,
                     FaultOutcome::Injected | FaultOutcome::Emulated => {
@@ -2095,9 +2531,20 @@ impl Vcpu {
                         self.exit_to_host(uc, e);
                         return;
                     }
-                    // Not a shadow fault: fall through to the
-                    // privileged-instruction path below.
-                    FaultOutcome::NotOurs => {}
+                    // A memory fault the shadow MMU declines means the guest
+                    // reached *outside its own address space* -- at the VMM,
+                    // which shares it. Report that, rather than falling through
+                    // to the privileged-instruction decoder and calling a
+                    // perfectly ordinary `mov` an unknown instruction.
+                    //
+                    // Privileged instructions do not arrive here: they raise
+                    // #GP, whose si_code is SI_KERNEL rather than
+                    // SEGV_MAPERR/SEGV_ACCERR.
+                    FaultOutcome::NotOurs => {
+                        let addr = (*info).si_addr() as u64;
+                        self.exit_to_host(uc, Exit::Fault { addr, rip: self.regs.rip });
+                        return;
+                    }
                 }
             }
         }
@@ -2119,6 +2566,9 @@ impl Vcpu {
         };
 
         self.emulated_insns += 1;
+        if stats_enabled() {
+            *self.insn_counts.entry(insn_name(&d.insn)).or_insert(0) += 1;
+        }
         let next = rip + d.len as u64;
 
         match d.insn {
@@ -2590,6 +3040,29 @@ impl Vcpu {
     }
 }
 
+// Open the protection key, then fall into [`exit_trampoline`].
+//
+// A separate entry point rather than a branch inside `exit_trampoline`, because
+// the branch would itself have to read VMM memory to know which way to go.
+// `wrpkru` clobbers only eax/ecx/edx, so the `vcpu` argument in RDI survives.
+core::arch::global_asm!(
+    ".globl kvmu_exit_trampoline_pku",
+    ".hidden kvmu_exit_trampoline_pku",
+    "kvmu_exit_trampoline_pku:",
+    "xorl %eax, %eax",
+    "xorl %ecx, %ecx",
+    "xorl %edx, %edx",
+    "wrpkru",
+    "jmp {rust}",
+    rust = sym exit_trampoline,
+    options(att_syntax)
+);
+
+extern "C" {
+    /// Assembly shim that re-opens the PKU key before [`exit_trampoline`].
+    fn kvmu_exit_trampoline_pku();
+}
+
 /// Resumes host execution after a VM exit.
 ///
 /// `sigreturn` drops us here on the host stack, out of signal context, so the
@@ -2708,7 +3181,29 @@ pub fn default_cpuid() -> Vec<CpuidEntry> {
         // `kvmu_pv_irq_init()` (see kernel/pvirq.py), which is vendor-neutral
         // and needs nothing from us. Advertising it here keeps this table
         // honest about the CPU and proves that path is the one doing the work.
-        e(0x7, 0, 0, (1 << 0) | (1 << 7) | (1 << 20), 0, 0),
+        //
+        // SMAP (bit 20) is deliberately **not** advertised, and that is a
+        // performance decision with a measured basis. `stac`/`clac` are
+        // privileged, so each one is a full signal round trip to flip one
+        // virtual RFLAGS bit -- and Linux brackets every `copy_{to,from}_user`
+        // with a pair. `KVMU_STATS=1` counted **19,057** of them in one boot,
+        // 12% of all traps, third behind only the two console I/O opcodes.
+        //
+        // Nothing needs to be emulated away to remove them: Linux emits `stac`
+        // through `alternative("", __ASM_STAC, X86_FEATURE_SMAP)`, so a guest
+        // that sees no SMAP has them patched to NOPs before it leaves
+        // `check_bugs()`. Stock kernel machinery, no guest patch, no decoder
+        // work.
+        //
+        // What the guest gives up is real and worth stating: SMAP is a
+        // hardening feature, and without it a guest-kernel bug that touches
+        // user memory outside `copy_*_user` faults on hardware but not here.
+        // It costs nothing kvmu was providing, though -- `Shadow` enforces SMAP
+        // only when the guest sets `CR4.SMAP`, which it now never will, so the
+        // walker and the guest agree. kvmu is a bring-up tool, not a sandbox
+        // (see the isolation section above); this changes no boundary that was
+        // being relied on.
+        e(0x7, 0, 0, (1 << 0) | (1 << 7), 0, 0),
         // Leaf 0xA: performance monitoring. Version 0 == none available.
         e(0xa, 0, 0, 0, 0, 0),
         // Leaf 0xB: extended topology. One thread per core, one core, so the
@@ -2858,11 +3353,19 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, ucp: *mut c_void
     if !in_guest && debug_enabled() {
         // SAFETY: reading the trapped context for diagnostics only.
         unsafe {
+            // `code` and `rsp` are what distinguish the failure modes here and
+            // are worth the two extra fields: si_code separates a protection-key
+            // denial (SEGV_PKUERR=4) from a #GP (SI_KERNEL=128, si_addr=0), which
+            // look identical otherwise, and a trampoline fault is almost always
+            // about where RSP points.
             eprintln!(
-                "kvmu: DECLINED sig={} rip={:#x} addr={:#x} vcpu_null={}",
+                "kvmu: DECLINED sig={} code={} rip={:#x} addr={:#x} rsp={:#x} err={:#x} vcpu_null={}",
                 sig,
+                (*info).si_code,
                 (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64,
                 (*info).si_addr() as u64,
+                (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64,
+                (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64,
                 vcpu.is_null(),
             );
         }
