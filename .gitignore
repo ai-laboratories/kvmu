@@ -1,0 +1,8 @@
+
+# Release bundles: 13MB of binaries, rebuilt by scripts/make-release.sh.
+# Publishing these is a licensing decision (see the README that script emits),
+# not something that should happen by an accidental `git add`.
+dist/
+
+# Infrastructure notes: contains an API token. Never commit.
+hertzner.md
